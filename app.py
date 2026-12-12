@@ -1,0 +1,731 @@
+"""Streamlit UI for HR Operations (OLTP + SCD Type 2) and Executive Analytics (OLAP)."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+import altair as alt
+import streamlit as st
+
+from src.db_manager import DatabaseConnection
+from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
+from src.models import Employee, Project, Review, VALID_PROJECT_STATUSES
+
+
+st.set_page_config(
+    page_title="Employee Analytics & Data Warehouse",
+    page_icon="📊",
+    layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetric"] {
+        background-color: #161B22;
+        border: 1px solid #263042;
+        border-radius: 10px;
+        padding: 14px 16px;
+    }
+    [data-testid="stMetricLabel"] {
+        color: #94A3B8 !important;
+    }
+    [data-testid="stMetricValue"] {
+        color: #F8FAFC !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+DEPT_PALETTE = ["#38BDF8", "#34D399", "#F59E0B"]
+OVERTIME_PALETTE = ["#38BDF8", "#F87171"]
+STATUS_PALETTE = ["#38BDF8", "#34D399", "#F87171", "#A78BFA"]
+
+
+def _as_str(value: str | None, default: str = "") -> str:
+    """Safely narrow optional Streamlit selectbox return values."""
+    return value if value is not None else default
+
+
+def _as_date(value: Any, default: date | None = None) -> date:
+    """Safely narrow Streamlit date_input return values to a single date."""
+    if isinstance(value, date):
+        return value
+    if isinstance(value, (tuple, list)) and value and isinstance(value[0], date):
+        return value[0]
+    return default or date.today()
+
+
+def style_dark_chart(chart: alt.Chart) -> Any:
+    """Style Altair charts for dark mode (pass theme=None to st.altair_chart so this isn't overridden)."""
+    return (
+        chart.properties(background="#161B22", padding={"left": 12, "right": 12, "top": 12, "bottom": 12})
+        .configure_view(stroke="#263042", strokeWidth=1)
+        .configure_axis(
+            labelColor="#CBD5E1",
+            titleColor="#F8FAFC",
+            gridColor="#263042",
+            domainColor="#334155",
+            tickColor="#334155",
+            labelFontSize=12,
+            titleFontSize=13,
+        )
+        .configure_legend(
+            labelColor="#E2E8F0",
+            titleColor="#F8FAFC",
+            labelFontSize=12,
+            titleFontSize=13,
+        )
+    )
+
+
+@st.cache_resource
+def get_managers() -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
+    """Instantiate DAL managers backed by the Singleton DatabaseConnection."""
+    return (
+        EmployeeManager(),
+        ProjectManager(),
+        ReviewManager(),
+        AnalyticsManager(),
+    )
+
+
+@st.cache_data(ttl=300)
+def _cached_departments(_emp_mgr: EmployeeManager) -> list[dict[str, Any]]:
+    return _emp_mgr.get_departments()
+
+
+@st.cache_data(ttl=300)
+def _cached_job_roles(_emp_mgr: EmployeeManager) -> list[str]:
+    return _emp_mgr.get_job_roles()
+
+
+@st.cache_data(ttl=300)
+def _cached_dept_analytics(
+    _analytics_mgr: AnalyticsManager, selected_dept: str
+) -> tuple[dict[str, Any], Any, Any, Any]:
+    return (
+        _analytics_mgr.get_kpi_summary(selected_dept),
+        _analytics_mgr.get_yoy_performance_trends(selected_dept),
+        _analytics_mgr.get_attrition_risk_analysis(selected_dept),
+        _analytics_mgr.get_project_bottleneck_analysis(selected_dept),
+    )
+
+
+@st.cache_data(ttl=300)
+def _cached_top_performers(
+    _analytics_mgr: AnalyticsManager, selected_dept: str, top_n: int
+) -> Any:
+    return _analytics_mgr.get_top_performers_by_department(selected_dept, top_n=top_n)
+
+
+@st.cache_data(ttl=120)
+def _cached_employees_with_history(_emp_mgr: EmployeeManager, limit: int = 30) -> list[dict[str, Any]]:
+    return _emp_mgr.get_employees_with_history(limit=limit)
+
+
+@st.cache_data(ttl=120)
+def _cached_search_employees(
+    _emp_mgr: EmployeeManager, search_term: str, limit: int = 25
+) -> list[dict[str, Any]]:
+    return _emp_mgr.search_employees(search_term, limit=limit)
+
+
+@st.cache_data(ttl=120)
+def _cached_projects(_proj_mgr: ProjectManager) -> list[dict[str, Any]]:
+    return _proj_mgr.get_projects()
+
+
+@st.cache_data(ttl=120)
+def _cached_next_emp_code(_emp_mgr: EmployeeManager) -> str:
+    return _emp_mgr.generate_next_emp_code()
+
+
+@st.cache_data(ttl=120)
+def _cached_next_project_code(_proj_mgr: ProjectManager) -> str:
+    return _proj_mgr.generate_next_project_code()
+
+
+def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
+    """Verify MySQL connectivity and presence of hr_dw tables."""
+    if st.session_state.get("_dw_ready"):
+        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+    try:
+        row = db.fetch_one(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM information_schema.tables
+            WHERE table_schema = 'hr_dw' AND table_name = 'Fact_PerformanceReviews'
+            """
+        )
+        if not row or int(row["cnt"]) == 0:
+            return False, "Schemas not initialized yet. Run `python data/synthesizer.py` first."
+        st.session_state["_dw_ready"] = True
+        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def render_connection_sidebar(db: DatabaseConnection) -> bool:
+    """Render compact sidebar navigation and MySQL connection status."""
+    st.sidebar.title("HR Data Warehouse")
+    is_ready, status_msg = check_dw_ready(db)
+
+    if is_ready:
+        st.sidebar.success(status_msg)
+    else:
+        st.sidebar.error(status_msg)
+
+    cfg = DatabaseConnection._load_config()
+    with st.sidebar.expander("MySQL Connection Settings", expanded=not is_ready):
+        host = st.text_input("Host", value=str(cfg.get("host", "localhost")))
+        port = st.number_input("Port", value=int(cfg.get("port", 3306)), step=1)
+        user = st.text_input("User", value=str(cfg.get("user", "root")))
+        password = st.text_input("Password", type="password", value="")
+        if st.button("Reconnect MySQL"):
+            st.session_state.pop("_dw_ready", None)
+            st.cache_data.clear()
+            DatabaseConnection.configure(
+                host=host, port=int(port), user=user, password=password
+            )
+            st.rerun()
+
+    return is_ready
+
+
+def render_analytics_dashboard(
+    emp_mgr: EmployeeManager, analytics_mgr: AnalyticsManager
+) -> None:
+    """Render OLAP Star Schema executive dashboards."""
+    st.header("Executive Analytics Dashboard (OLAP Star Schema)")
+
+    depts = ["All"] + [d["department_name"] for d in _cached_departments(emp_mgr)]
+    col_f1, col_f2 = st.columns([1, 3])
+    with col_f1:
+        selected_dept = _as_str(st.selectbox("Filter by Department", depts), "All")
+    with col_f2:
+        st.write("")
+        top_n = st.slider("Top N Performers per Department", min_value=3, max_value=15, value=5)
+
+    kpis, yoy_df, attr_df, proj_df = _cached_dept_analytics(analytics_mgr, selected_dept)
+    top_df = _cached_top_performers(analytics_mgr, selected_dept, top_n)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Current Employees", f"{kpis['total_employees']:,}")
+    k2.metric("Fact Reviews Analyzed", f"{kpis['total_reviews']:,}")
+    k3.metric("Avg Performance Score", f"{kpis['avg_performance_score']:.2f} / 5.00")
+    k4.metric("Attrition Rate", f"{kpis['attrition_rate']:.2f}%")
+
+    st.caption(
+        f"SCD Type 2 Historical Versions Tracked in Dim_Employee: "
+        f"{kpis['scd_historical_versions']:,} | "
+        f"Avg Monthly Income: ${kpis['avg_monthly_income']:,.2f}"
+    )
+
+    st.divider()
+
+    # 1. Year-over-Year Performance Trends
+    st.subheader("1. Year-over-Year Performance Trends")
+    if not yoy_df.empty:
+        yoy_df["year_str"] = yoy_df["year"].astype(str)
+        yoy_chart = style_dark_chart(
+            alt.Chart(yoy_df)
+            .mark_line(point=alt.OverlayMarkDef(size=70), strokeWidth=3)
+            .encode(
+                x=alt.X("year_str:O", title="Review Year", axis=alt.Axis(labelAngle=0)),
+                y=alt.Y(
+                    "avg_performance_score:Q",
+                    title="Avg Performance Score",
+                    scale=alt.Scale(zero=False),
+                ),
+                color=alt.Color(
+                    "department_name:N",
+                    title="Department",
+                    scale=alt.Scale(range=DEPT_PALETTE),
+                ),
+                tooltip=[
+                    "year",
+                    "department_name",
+                    "avg_performance_score",
+                    "yoy_change",
+                    "total_reviews",
+                ],
+            )
+            .properties(height=320)
+        )
+        st.altair_chart(yoy_chart, theme=None, use_container_width=True)
+        with st.expander("View YoY Trend Table (CTE + LAG)"):
+            st.dataframe(yoy_df.drop(columns=["year_str"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("No review trend data available.")
+
+    st.divider()
+
+    # 2. Top-Performing Employees by Department (DENSE_RANK)
+    st.subheader("2. Top-Performing Employees by Department (SQL DENSE_RANK)")
+    if not top_df.empty:
+        top_chart = style_dark_chart(
+            alt.Chart(top_df)
+            .mark_bar(cornerRadiusEnd=4)
+            .encode(
+                x=alt.X("avg_score:Q", title="Avg Performance Score", scale=alt.Scale(domain=[0, 5])),
+                y=alt.Y("full_name:N", sort="-x", title="Employee"),
+                color=alt.Color(
+                    "department_name:N",
+                    title="Department",
+                    scale=alt.Scale(range=DEPT_PALETTE),
+                ),
+                tooltip=[
+                    "dept_rank",
+                    "emp_code",
+                    "full_name",
+                    "department_name",
+                    "job_role",
+                    "avg_score",
+                    "review_count",
+                ],
+            )
+            .properties(height=340)
+        )
+        st.altair_chart(top_chart, theme=None, use_container_width=True)
+        st.dataframe(top_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No top-performer records found.")
+
+    st.divider()
+
+    # 3. Attrition Risk & Project Bottleneck Analysis
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.subheader("3a. Attrition Risk Analysis")
+        if not attr_df.empty:
+            attr_chart = style_dark_chart(
+                alt.Chart(attr_df)
+                .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                .encode(
+                    x=alt.X("department_name:N", title="Department", axis=alt.Axis(labelAngle=-15)),
+                    y=alt.Y("attrition_rate_pct:Q", title="Attrition Rate (%)"),
+                    color=alt.Color(
+                        "overtime:N",
+                        title="Overtime",
+                        scale=alt.Scale(domain=["No", "Yes"], range=OVERTIME_PALETTE),
+                    ),
+                    xOffset="overtime:N",
+                    tooltip=[
+                        "department_name",
+                        "overtime",
+                        "headcount",
+                        "attrition_count",
+                        "attrition_rate_pct",
+                        "avg_job_satisfaction",
+                    ],
+                )
+                .properties(height=310)
+            )
+            st.altair_chart(attr_chart, theme=None, use_container_width=True)
+            st.dataframe(attr_df, use_container_width=True, hide_index=True)
+
+    with col_right:
+        st.subheader("3b. Project Bottleneck Analysis")
+        if not proj_df.empty:
+            proj_chart = style_dark_chart(
+                alt.Chart(proj_df)
+                .mark_circle(size=160, opacity=0.9)
+                .encode(
+                    x=alt.X(
+                        "avg_allocation_pct:Q",
+                        title="Avg Allocation (%)",
+                        scale=alt.Scale(zero=False),
+                    ),
+                    y=alt.Y(
+                        "avg_performance_score:Q",
+                        title="Avg Performance Score",
+                        scale=alt.Scale(zero=False),
+                    ),
+                    color=alt.Color(
+                        "status:N",
+                        title="Project Status",
+                        scale=alt.Scale(
+                            domain=["Active", "Completed", "Delayed", "On Hold"],
+                            range=STATUS_PALETTE,
+                        ),
+                    ),
+                    tooltip=[
+                        "project_code",
+                        "project_name",
+                        "status",
+                        "staff_count",
+                        "avg_allocation_pct",
+                        "avg_performance_score",
+                        "avg_work_life_balance",
+                    ],
+                )
+                .properties(height=310)
+            )
+            st.altair_chart(proj_chart, theme=None, use_container_width=True)
+            st.dataframe(proj_df, use_container_width=True, hide_index=True)
+
+
+def render_hr_operations(
+    emp_mgr: EmployeeManager, proj_mgr: ProjectManager, rev_mgr: ReviewManager
+) -> None:
+    """Render OLTP forms and SCD Type 2 management."""
+    st.header("HR Operations & SCD Type 2 Management")
+
+    depts = _cached_departments(emp_mgr)
+    dept_name_to_id = {d["department_name"]: d["department_id"] for d in depts}
+    dept_names = list(dept_name_to_id.keys())
+    roles = _cached_job_roles(emp_mgr)
+
+    tab_scd2, tab_onboard, tab_project, tab_review = st.tabs(
+        [
+            "Update Employee (SCD Type 2)",
+            "Onboard Employee",
+            "Projects & Assignments",
+            "Submit Performance Review",
+        ]
+    )
+
+    # Tab 1: Update employee attributes -> runs sp_update_employee_scd2 and shows Dim_Employee timeline
+    with tab_scd2:
+        st.subheader("Update Department / Role / Salary (Triggers SCD Type 2)")
+        st.caption(
+            "Updating Department, Job Role, Job Level, Salary, or Attrition expires the current "
+            "Dim_Employee row (is_current = 0) and inserts a new active version (is_current = 1)."
+        )
+
+        col_s1, col_s2 = st.columns([2, 1])
+        with col_s1:
+            search_q = st.text_input(
+                "Search Employee by Code, Name, or Email",
+                placeholder="e.g. EMP00001 or John",
+            )
+        with col_s2:
+            show_hist_only = st.checkbox("Show sample employees with SCD2 history", value=True)
+
+        # Query only top 25 matches on demand so we never load all 26,000 rows into a dropdown
+        selected_emp_id: int | None = None
+        if search_q.strip():
+            matches = _cached_search_employees(emp_mgr, search_q.strip(), limit=25)
+            if matches:
+                emp_options = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']}, {m['job_role']})": m["employee_id"]
+                    for m in matches
+                }
+                chosen_label = _as_str(st.selectbox("Matching Employees", list(emp_options.keys())))
+                selected_emp_id = emp_options[chosen_label]
+            else:
+                st.warning("No matching employees found.")
+        elif show_hist_only:
+            hist_list = _cached_employees_with_history(emp_mgr, limit=30)
+            if hist_list:
+                emp_options = {
+                    f"{h['emp_code']} - {h['full_name']} ({h['version_count']} SCD2 versions)": h["employee_id"]
+                    for h in hist_list
+                }
+                chosen_label = _as_str(
+                    st.selectbox("Employees with Existing SCD Type 2 History", list(emp_options.keys()))
+                )
+                selected_emp_id = emp_options[chosen_label]
+        else:
+            recent = _cached_search_employees(emp_mgr, "", limit=25)
+            if recent:
+                emp_options = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']})": m["employee_id"]
+                    for m in recent
+                }
+                chosen_label = _as_str(st.selectbox("Recent Employees", list(emp_options.keys())))
+                selected_emp_id = emp_options[chosen_label]
+
+        if selected_emp_id is not None:
+            emp_row = emp_mgr.get_employee_by_id(selected_emp_id)
+            if emp_row:
+                with st.form("scd2_update_form"):
+                    c1, c2, c3 = st.columns(3)
+                    cur_dept_idx = (
+                        dept_names.index(emp_row["department_name"])
+                        if emp_row["department_name"] in dept_names
+                        else 0
+                    )
+                    new_dept_name = _as_str(c1.selectbox("Department", dept_names, index=cur_dept_idx))
+
+                    role_list = roles if emp_row["job_role"] in roles else [emp_row["job_role"]] + roles
+                    new_role = _as_str(
+                        c2.selectbox("Job Role", role_list, index=role_list.index(emp_row["job_role"]))
+                    )
+                    new_level = c3.number_input(
+                        "Job Level (1-5)", min_value=1, max_value=5, value=int(emp_row["job_level"])
+                    )
+
+                    c4, c5, c6 = st.columns(3)
+                    new_income = c4.number_input(
+                        "Monthly Income ($)",
+                        min_value=500.0,
+                        step=250.0,
+                        value=float(emp_row["monthly_income"]),
+                    )
+                    new_overtime = _as_str(
+                        c5.selectbox(
+                            "Overtime", ["No", "Yes"], index=0 if emp_row["overtime"] == "No" else 1
+                        ),
+                        "No",
+                    )
+                    new_attrition = _as_str(
+                        c6.selectbox(
+                            "Attrition Status",
+                            ["Active (0)", "Attrited (1)"],
+                            index=int(emp_row["attrition_flag"]),
+                        ),
+                        "Active (0)",
+                    )
+
+                    submitted = st.form_submit_button("Save Update (Trigger SCD Type 2)")
+                    if submitted:
+                        try:
+                            emp_mgr.update_employee_scd2(
+                                employee_id=selected_emp_id,
+                                new_department_id=dept_name_to_id[new_dept_name],
+                                new_job_role=new_role,
+                                new_job_level=int(new_level),
+                                new_monthly_income=float(new_income),
+                                new_overtime=new_overtime,
+                                new_attrition_flag=1 if "1" in new_attrition else 0,
+                            )
+                            st.cache_data.clear()
+                            st.session_state["scd2_flash_msg"] = (
+                                f"Updated {emp_row['emp_code']} in OLTP and recorded SCD Type 2 version in Dim_Employee."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+
+                if flash_msg := st.session_state.pop("scd2_flash_msg", None):
+                    st.success(flash_msg)
+
+                st.markdown("**SCD Type 2 Version Timeline (`hr_dw.Dim_Employee`)**")
+                scd_df = emp_mgr.get_scd2_history(selected_emp_id)
+                if not scd_df.empty:
+                    scd_df["version_status"] = scd_df["is_current"].map(
+                        {1: "ACTIVE (Current)", 0: "EXPIRED (Historical)"}
+                    )
+                    styled_scd = scd_df.style.map(
+                        lambda val: (
+                            "color: #34D399; font-weight: 600;"
+                            if val == "ACTIVE (Current)"
+                            else "color: #FBBF24;"
+                        ),
+                        subset=["version_status"],
+                    )
+                    st.dataframe(styled_scd, use_container_width=True, hide_index=True)
+                else:
+                    st.dataframe(scd_df, use_container_width=True, hide_index=True)
+
+    # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
+    with tab_onboard:
+        st.subheader("Onboard New Employee")
+        if flash_msg := st.session_state.pop("onboard_flash_msg", None):
+            st.success(flash_msg)
+        default_code = _cached_next_emp_code(emp_mgr)
+        with st.form("onboard_form", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            emp_code = c1.text_input("Employee Code", value=default_code)
+            first_name = c2.text_input("First Name")
+            last_name = c3.text_input("Last Name")
+
+            c4, c5, c6 = st.columns(3)
+            email = c4.text_input("Email")
+            gender = _as_str(c5.selectbox("Gender", ["Male", "Female", "Other"]), "Male")
+            age = c6.number_input("Age", min_value=18, max_value=80, value=28)
+
+            c7, c8, c9 = st.columns(3)
+            edu_field = _as_str(
+                c7.selectbox(
+                    "Education Field",
+                    ["Life Sciences", "Medical", "Marketing", "Technical Degree", "Human Resources", "Other"],
+                ),
+                "Other",
+            )
+            hire_dt = _as_date(c8.date_input("Hire Date", value=date.today()))
+            dept_choice = _as_str(c9.selectbox("Department", dept_names))
+
+            c10, c11, c12, c13 = st.columns(4)
+            role_choice = _as_str(c10.selectbox("Job Role", roles))
+            level_val = c11.number_input("Job Level", min_value=1, max_value=5, value=2)
+            income_val = c12.number_input("Monthly Income ($)", min_value=500.0, value=5500.0, step=250.0)
+            ot_val = _as_str(c13.selectbox("Overtime", ["No", "Yes"]), "No")
+
+            if st.form_submit_button("Onboard Employee"):
+                try:
+                    emp = Employee(
+                        emp_code=emp_code,
+                        first_name=first_name,
+                        last_name=last_name,
+                        email=email,
+                        gender=gender,
+                        age=int(age),
+                        education_field=edu_field,
+                        hire_date=hire_dt,
+                        department_id=dept_name_to_id[dept_choice],
+                        job_role=role_choice,
+                        job_level=int(level_val),
+                        monthly_income=float(income_val),
+                        overtime=ot_val,
+                    )
+                    new_id = emp_mgr.onboard_employee(emp)
+                    st.cache_data.clear()
+                    st.session_state["onboard_flash_msg"] = (
+                        f"Onboarded {emp.full_name} ({emp.emp_code}, ID={new_id}) to OLTP & Dim_Employee!"
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+    # Tab 3: Create projects (synced to Dim_Project) and manage OLTP allocations
+    with tab_project:
+        col_p1, col_p2 = st.columns(2)
+
+        with col_p1:
+            st.subheader("Create Project")
+            if flash_msg := st.session_state.pop("project_flash_msg", None):
+                st.success(flash_msg)
+            next_pcode = _cached_next_project_code(proj_mgr)
+            with st.form("create_project_form", clear_on_submit=True):
+                p_code = st.text_input("Project Code", value=next_pcode)
+                p_name = st.text_input("Project Name")
+                p_dept = _as_str(st.selectbox("Owning Department", dept_names, key="proj_dept"))
+                p_start = _as_date(st.date_input("Start Date", value=date.today()))
+                p_end = _as_date(
+                    st.date_input("Target End Date", value=date(date.today().year + 1, 6, 30))
+                )
+                p_status = _as_str(st.selectbox("Status", list(VALID_PROJECT_STATUSES)), "Active")
+
+                if st.form_submit_button("Create Project"):
+                    try:
+                        proj = Project(
+                            project_code=p_code,
+                            project_name=p_name,
+                            department_id=dept_name_to_id[p_dept],
+                            start_date=p_start,
+                            end_date=p_end,
+                            status=p_status,
+                        )
+                        pid = proj_mgr.create_project(proj)
+                        st.cache_data.clear()
+                        st.session_state["project_flash_msg"] = (
+                            f"Created project {proj.project_name} (ID={pid}) & synced Dim_Project."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+        with col_p2:
+            st.subheader("Assign Employee to Project")
+            assign_search = st.text_input("Filter Employee (Code/Name)", key="assign_emp_search")
+            emp_matches = _cached_search_employees(emp_mgr, assign_search.strip(), limit=25)
+            projects = _cached_projects(proj_mgr)
+
+            if emp_matches and projects:
+                with st.form("assign_form"):
+                    emp_map = {
+                        f"{m['emp_code']} - {m['full_name']}": m["employee_id"] for m in emp_matches
+                    }
+                    proj_map = {
+                        f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]
+                        for p in projects
+                    }
+                    sel_emp = _as_str(st.selectbox("Employee", list(emp_map.keys())))
+                    sel_proj = _as_str(st.selectbox("Project", list(proj_map.keys())))
+                    role_on_proj = st.text_input("Role on Project", value="Lead Contributor")
+                    alloc = st.slider("Allocation %", min_value=10, max_value=100, value=50, step=5)
+                    assign_dt = _as_date(st.date_input("Assigned Date", value=date.today()))
+
+                    if st.form_submit_button("Assign to Project"):
+                        try:
+                            proj_mgr.assign_employee(
+                                employee_id=emp_map[sel_emp],
+                                project_id=proj_map[sel_proj],
+                                role_on_project=role_on_proj,
+                                allocation_pct=int(alloc),
+                                assigned_date=assign_dt,
+                            )
+                            st.cache_data.clear()
+                            st.success("Project assignment saved in OLTP.")
+                        except Exception as exc:
+                            st.error(str(exc))
+
+    # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
+    with tab_review:
+        st.subheader("Submit Performance Review (OLTP -> Fact_PerformanceReviews)")
+        rev_search = st.text_input("Find Employee (Code/Name)", key="rev_emp_search")
+        rev_matches = _cached_search_employees(emp_mgr, rev_search.strip(), limit=25)
+        projects = _cached_projects(proj_mgr)
+
+        if rev_matches and projects:
+            with st.form("review_form", clear_on_submit=True):
+                emp_map = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']})": m["employee_id"]
+                    for m in rev_matches
+                }
+                proj_map = {
+                    f"{p['project_code']} - {p['project_name']}": p["project_id"]
+                    for p in projects
+                }
+                c1, c2, c3 = st.columns(3)
+                sel_emp = _as_str(c1.selectbox("Employee", list(emp_map.keys())))
+                sel_proj = _as_str(c2.selectbox("Project", list(proj_map.keys())))
+                rev_dt = _as_date(c3.date_input("Review Date", value=date.today()))
+
+                c4, c5, c6 = st.columns(3)
+                perf_score = c4.slider("Performance Score", 1.0, 5.0, 4.0, 0.1)
+                job_sat = c5.slider("Job Satisfaction (1-4)", 1, 4, 3)
+                wlb = c6.slider("Work-Life Balance (1-4)", 1, 4, 3)
+
+                notes = st.text_input("Reviewer Notes", value="Quarterly performance evaluation")
+
+                if st.form_submit_button("Submit Review"):
+                    try:
+                        rev = Review(
+                            employee_id=emp_map[sel_emp],
+                            project_id=proj_map[sel_proj],
+                            review_date=rev_dt,
+                            performance_score=float(perf_score),
+                            job_satisfaction=int(job_sat),
+                            work_life_balance=int(wlb),
+                            reviewer_notes=notes,
+                        )
+                        rid = rev_mgr.submit_review(rev)
+                        st.cache_data.clear()
+                        st.success(
+                            f"Review ID={rid} ({rev.performance_tier()}) saved to OLTP and synced to Fact_PerformanceReviews!"
+                        )
+                    except Exception as exc:
+                        st.error(str(exc))
+
+
+def main() -> None:
+    emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
+    is_ready = render_connection_sidebar(emp_mgr)
+
+    page = st.sidebar.radio(
+        "Navigation",
+        ["Analytics Dashboard", "HR Operations & SCD Type 2"],
+    )
+
+    if not is_ready:
+        st.title("Enterprise Employee Analytics & Data Warehouse")
+        st.warning(
+            "Database is not ready yet. Ensure MySQL 8.0 is running on port 3306, configure `.env` "
+            "(or enter credentials in the sidebar), and run `python data/synthesizer.py` to populate the schemas."
+        )
+        return
+
+    if page == "Analytics Dashboard":
+        render_analytics_dashboard(emp_mgr, analytics_mgr)
+    else:
+        render_hr_operations(emp_mgr, proj_mgr, rev_mgr)
+
+
+if __name__ == "__main__":
+    main()
