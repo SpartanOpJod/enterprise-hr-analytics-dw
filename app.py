@@ -224,3 +224,40 @@ def render_analytics_dashboard(
     )
 
     st.divider()
+
+    # 1. Year-over-Year Performance Trends
+    st.subheader("1. Year-over-Year Performance Trends")
+    if not yoy_df.empty:
+        yoy_df["year_str"] = yoy_df["year"].astype(str)
+        yoy_chart = style_dark_chart(
+            alt.Chart(yoy_df)
+            .mark_line(point=alt.OverlayMarkDef(size=70), strokeWidth=3)
+            .encode(
+                x=alt.X("year_str:O", title="Review Year", axis=alt.Axis(labelAngle=0)),
+                y=alt.Y(
+                    "avg_performance_score:Q",
+                    title="Avg Performance Score",
+                    scale=alt.Scale(zero=False),
+                ),
+                color=alt.Color(
+                    "department_name:N",
+                    title="Department",
+                    scale=alt.Scale(range=DEPT_PALETTE),
+                ),
+                tooltip=[
+                    "year",
+                    "department_name",
+                    "avg_performance_score",
+                    "yoy_change",
+                    "total_reviews",
+                ],
+            )
+            .properties(height=320)
+        )
+        st.altair_chart(yoy_chart, theme=None, use_container_width=True)
+        with st.expander("View YoY Trend Table (CTE + LAG)"):
+            st.dataframe(yoy_df.drop(columns=["year_str"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("No review trend data available.")
+
+    st.divider()
