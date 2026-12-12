@@ -439,7 +439,7 @@ def render_hr_operations(
                 chosen_label = _as_str(st.selectbox("Recent Employees", list(emp_options.keys())))
                 selected_emp_id = emp_options[chosen_label]
 
-                        if selected_emp_id is not None:
+        if selected_emp_id is not None:
             emp_row = emp_mgr.get_employee_by_id(selected_emp_id)
             if emp_row:
                 with st.form("scd2_update_form"):
