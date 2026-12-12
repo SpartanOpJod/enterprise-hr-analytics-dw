@@ -334,3 +334,33 @@ class DataSynthesizer:
         for key, val in counts.items():
             print(f"  - {key}: {val:,}")
         return counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="HR Data Synthesizer & Warehouse Loader")
+    parser.add_argument("--employees", type=int, default=26000, help="Number of unique employees")
+    parser.add_argument("--generate-only", action="store_true", help="Synthesize without DB load")
+    parser.add_argument("--save-csv", action="store_true", help="Write synthesized CSV to data/")
+    args = parser.parse_args()
+
+    synth = DataSynthesizer(num_employees=args.employees)
+    if args.generate_only:
+        t0 = time.perf_counter()
+        df = synth.synthesize_events()
+        elapsed = time.perf_counter() - t0
+        review_rows = int(df["review_date"].notna().sum())
+        scd_events = int((df["event_type"] != "ANNUAL_REVIEW").sum())
+        print(f"Synthesized {len(df):,} total rows in {elapsed:.2f}s")
+        print(f"Unique employees: {df['emp_code'].nunique():,}")
+        print(f"Review rows: {review_rows:,}")
+        print(f"SCD2 transition events: {scd_events:,}")
+        if args.save_csv:
+            out_path = PROJECT_ROOT / "data" / "synthesized_hr_events.csv"
+            df.to_csv(out_path, index=False)
+            print(f"Saved to {out_path}")
+    else:
+        synth.run_full_pipeline(save_csv=args.save_csv)
+
+
+if __name__ == "__main__":
+    main()
