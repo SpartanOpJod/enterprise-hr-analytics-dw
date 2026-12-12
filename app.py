@@ -79,3 +79,117 @@ def style_dark_chart(chart: alt.Chart) -> Any:
             titleFontSize=13,
         )
     )
+
+
+@st.cache_resource
+def get_managers() -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
+    """Instantiate DAL managers backed by the Singleton DatabaseConnection."""
+    return (
+        EmployeeManager(),
+        ProjectManager(),
+        ReviewManager(),
+        AnalyticsManager(),
+    )
+
+
+@st.cache_data(ttl=300)
+def _cached_departments(_emp_mgr: EmployeeManager) -> list[dict[str, Any]]:
+    return _emp_mgr.get_departments()
+
+
+@st.cache_data(ttl=300)
+def _cached_job_roles(_emp_mgr: EmployeeManager) -> list[str]:
+    return _emp_mgr.get_job_roles()
+
+
+@st.cache_data(ttl=300)
+def _cached_dept_analytics(
+    _analytics_mgr: AnalyticsManager, selected_dept: str
+) -> tuple[dict[str, Any], Any, Any, Any]:
+    return (
+        _analytics_mgr.get_kpi_summary(selected_dept),
+        _analytics_mgr.get_yoy_performance_trends(selected_dept),
+        _analytics_mgr.get_attrition_risk_analysis(selected_dept),
+        _analytics_mgr.get_project_bottleneck_analysis(selected_dept),
+    )
+
+
+@st.cache_data(ttl=300)
+def _cached_top_performers(
+    _analytics_mgr: AnalyticsManager, selected_dept: str, top_n: int
+) -> Any:
+    return _analytics_mgr.get_top_performers_by_department(selected_dept, top_n=top_n)
+
+
+@st.cache_data(ttl=120)
+def _cached_employees_with_history(_emp_mgr: EmployeeManager, limit: int = 30) -> list[dict[str, Any]]:
+    return _emp_mgr.get_employees_with_history(limit=limit)
+
+
+@st.cache_data(ttl=120)
+def _cached_search_employees(
+    _emp_mgr: EmployeeManager, search_term: str, limit: int = 25
+) -> list[dict[str, Any]]:
+    return _emp_mgr.search_employees(search_term, limit=limit)
+
+
+@st.cache_data(ttl=120)
+def _cached_projects(_proj_mgr: ProjectManager) -> list[dict[str, Any]]:
+    return _proj_mgr.get_projects()
+
+
+@st.cache_data(ttl=120)
+def _cached_next_emp_code(_emp_mgr: EmployeeManager) -> str:
+    return _emp_mgr.generate_next_emp_code()
+
+
+@st.cache_data(ttl=120)
+def _cached_next_project_code(_proj_mgr: ProjectManager) -> str:
+    return _proj_mgr.generate_next_project_code()
+
+
+def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
+    """Verify MySQL connectivity and presence of hr_dw tables."""
+    if st.session_state.get("_dw_ready"):
+        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+    try:
+        row = db.fetch_one(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM information_schema.tables
+            WHERE table_schema = 'hr_dw' AND table_name = 'Fact_PerformanceReviews'
+            """
+        )
+        if not row or int(row["cnt"]) == 0:
+            return False, "Schemas not initialized yet. Run `python data/synthesizer.py` first."
+        st.session_state["_dw_ready"] = True
+        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def render_connection_sidebar(db: DatabaseConnection) -> bool:
+    """Render compact sidebar navigation and MySQL connection status."""
+    st.sidebar.title("HR Data Warehouse")
+    is_ready, status_msg = check_dw_ready(db)
+
+    if is_ready:
+        st.sidebar.success(status_msg)
+    else:
+        st.sidebar.error(status_msg)
+
+    cfg = DatabaseConnection._load_config()
+    with st.sidebar.expander("MySQL Connection Settings", expanded=not is_ready):
+        host = st.text_input("Host", value=str(cfg.get("host", "localhost")))
+        port = st.number_input("Port", value=int(cfg.get("port", 3306)), step=1)
+        user = st.text_input("User", value=str(cfg.get("user", "root")))
+        password = st.text_input("Password", type="password", value="")
+        if st.button("Reconnect MySQL"):
+            st.session_state.pop("_dw_ready", None)
+            st.cache_data.clear()
+            DatabaseConnection.configure(
+                host=host, port=int(port), user=user, password=password
+            )
+            st.rerun()
+
+    return is_ready
