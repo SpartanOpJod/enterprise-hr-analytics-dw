@@ -204,3 +204,53 @@ class DatabaseConnection:
             return True
         except Exception:
             return False
+
+    def execute_query(
+        self, query: str, params: tuple[Any, ...] | list[Any] | None = None, commit: bool = True
+    ) -> int:
+        """Execute INSERT/UPDATE/DELETE and return affected row count."""
+        with self._connection_ctx(use_database=False) as conn:
+            try:
+                if not commit:
+                    conn.start_transaction()
+                with conn.cursor() as cursor:
+                    cursor.execute(query, params or ())
+                    return cursor.rowcount
+            except MySQLError as exc:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise RuntimeError(f"Database write error: {exc}") from exc
+
+    def insert_and_get_id(
+        self, query: str, params: tuple[Any, ...] | list[Any] | None = None
+    ) -> int:
+        """Execute an INSERT statement and return the generated auto-increment ID."""
+        with self._connection_ctx(use_database=False) as conn:
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(query, params or ())
+                    return int(cursor.lastrowid)
+            except MySQLError as exc:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise RuntimeError(f"Database insert error: {exc}") from exc
+
+    def execute_many(
+        self, query: str, rows: list[tuple[Any, ...]], batch_size: int = 5000
+    ) -> int:
+        """Bulk insert rows in batches inside a transaction."""
+        total = 0
+        with self._connection_ctx(use_database=False) as conn:
+            try:
+                conn.start_transaction()
+                with conn.cursor() as cursor:
+                    for idx in range(0, len(rows), batch_size):
+                        batch = rows[idx : idx + batch_size]
+                        cursor.executemany(query, batch)
+                        total += cursor.rowcount
+                    conn.commit()
+                return total
+            except MySQLError as exc:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise RuntimeError(f"Bulk insert error: {exc}") from exc
