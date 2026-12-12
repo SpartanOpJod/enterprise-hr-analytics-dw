@@ -262,3 +262,20 @@ class DataSynthesizer:
             "work_life_balance", "effective_date", "event_type",
         ]
         return pd.DataFrame(rows, columns=columns)
+
+    def run_full_pipeline(self, save_csv: bool = False) -> dict[str, int]:
+        """Run DDL -> synthesize 100k+ rows -> bulk load staging -> SQL ETL -> Procedures."""
+        t0 = time.perf_counter()
+        print("Step 1/5: Generating 100k+ synthesized rows and SCD2 events...")
+        df = self.synthesize_events()
+        print(f"          Generated {len(df):,} rows in {time.perf_counter() - t0:.2f}s.")
+
+        if save_csv:
+            out_path = PROJECT_ROOT / "data" / "synthesized_hr_events.csv"
+            df.to_csv(out_path, index=False)
+            print(f"          Saved CSV to {out_path}")
+
+        db = DatabaseConnection()
+
+        print("Step 2/5: Creating staging, OLTP, and OLAP tables...")
+        db.execute_sql_file(PROJECT_ROOT / "sql" / "01_ddl_schemas.sql")
