@@ -88,3 +88,74 @@ class Employee:
         if risk_points >= 2:
             return "Medium"
         return "Low"
+
+
+@dataclass
+class Project:
+    """Represents a Project entity and bottleneck evaluation rules."""
+
+    project_code: str
+    project_name: str
+    department_id: int
+    start_date: date
+    end_date: date | None = None
+    status: str = "Active"
+    project_id: int | None = None
+
+    def validate(self) -> None:
+        """Validate project fields, formats, and date boundaries."""
+        if not re.match(r"^PRJ-[A-Z0-9]+(?:-[A-Z0-9]+)*$", self.project_code.strip()):
+            raise ValueError(
+                "Invalid Project Code format. Expected uppercase 'PRJ-...' (e.g., PRJ-ENT-019)."
+            )
+        if not re.match(r"^(?=.*[A-Za-z])[A-Za-z0-9\s\-_&():/]{3,100}$", self.project_name.strip()):
+            raise ValueError(
+                "Project Name must be 3-100 characters and contain letters (cannot be numbers only)."
+            )
+        if self.status not in VALID_PROJECT_STATUSES:
+            raise ValueError(f"Project status must be one of {VALID_PROJECT_STATUSES}.")
+        if self.end_date is not None and self.end_date < self.start_date:
+            raise ValueError("Project end date cannot be earlier than start date.")
+
+    def is_bottleneck(self, avg_allocation_pct: float, avg_performance_score: float) -> bool:
+        """Identify potential project delivery bottlenecks."""
+        return (
+            self.status == "Delayed"
+            or (avg_allocation_pct >= 75.0 and avg_performance_score < 3.4)
+        )
+
+
+@dataclass
+class Review:
+    """Represents a Performance Review entity."""
+
+    employee_id: int
+    project_id: int
+    review_date: date
+    performance_score: float
+    job_satisfaction: int
+    work_life_balance: int
+    reviewer_notes: str = ""
+    review_id: int | None = None
+
+    def validate(self) -> None:
+        """Validate performance scores, rating bounds, and reviewer notes."""
+        if not (1.0 <= float(self.performance_score) <= 5.0):
+            raise ValueError("Performance score must be between 1.0 and 5.0.")
+        if not (1 <= int(self.job_satisfaction) <= 4):
+            raise ValueError("Job satisfaction must be between 1 and 4.")
+        if not (1 <= int(self.work_life_balance) <= 4):
+            raise ValueError("Work-life balance must be between 1 and 4.")
+        notes = self.reviewer_notes.strip()
+        if notes and (len(notes) < 3 or len(notes) > 255 or not re.search(r"[A-Za-z]", notes)):
+            raise ValueError(
+                "Reviewer notes must be 3-255 characters and contain descriptive text."
+            )
+
+    def performance_tier(self) -> str:
+        """Categorize the numeric review score."""
+        if self.performance_score >= 4.0:
+            return "Exceeds Expectations"
+        if self.performance_score >= 3.0:
+            return "Meets Expectations"
+        return "Needs Improvement"
