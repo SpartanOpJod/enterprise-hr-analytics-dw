@@ -251,3 +251,37 @@ FROM scd2_ranges r
 JOIN hr_oltp.employees e
     ON e.emp_code = r.emp_code
 ORDER BY e.employee_id, r.effective_date, r.stg_id;
+
+-- 8. Load Fact_PerformanceReviews (100,000+ rows):
+--    Point-in-time join links each review to the exact Dim_Employee version (and department)
+--    that was active on that review_date, preserving accurate historical reporting.
+INSERT INTO hr_dw.Fact_PerformanceReviews (
+    review_nk, emp_sk, dept_sk, project_sk, date_sk,
+    performance_score, job_satisfaction, work_life_balance,
+    salary_at_review, allocation_pct
+)
+SELECT
+    pr.review_id AS review_nk,
+    de.emp_sk,
+    dd.dept_sk,
+    dp.project_sk,
+    ddt.date_sk,
+    pr.performance_score,
+    pr.job_satisfaction,
+    pr.work_life_balance,
+    de.monthly_income AS salary_at_review,
+    COALESCE(a.allocation_pct, 50) AS allocation_pct
+FROM hr_oltp.performance_reviews pr
+JOIN hr_dw.Dim_Employee de
+    ON de.emp_nk = pr.employee_id
+   AND CAST(CONCAT(pr.review_date, ' 12:00:00') AS DATETIME)
+       BETWEEN de.start_date AND de.end_date
+JOIN hr_dw.Dim_Department dd
+    ON dd.department_name = de.department_name
+JOIN hr_dw.Dim_Project dp
+    ON dp.project_nk = pr.project_id
+JOIN hr_dw.Dim_Date ddt
+    ON ddt.full_date = pr.review_date
+LEFT JOIN hr_oltp.assignments a
+    ON a.employee_id = pr.employee_id
+   AND a.project_id = pr.project_id;
