@@ -1,0 +1,594 @@
+"""Data Access Layer (DAL) managers.
+
+All manager classes inherit directly from DatabaseConnection so they reuse the
+same Singleton pool, query helpers, and try-except transaction handling.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+import re
+from typing import Any
+
+import pandas as pd
+
+from src.db_manager import DatabaseConnection
+from src.models import Employee, Project, Review
+
+
+class EmployeeManager(DatabaseConnection):
+    """Handles OLTP employee CRUD and Data Warehouse SCD Type 2 operations."""
+
+    def get_departments(self) -> list[dict[str, Any]]:
+        """Return all departments from OLTP."""
+        try:
+            query = """
+                SELECT department_id, department_name, location, budget
+                FROM hr_oltp.departments
+                ORDER BY department_name
+            """
+            return self.fetch_all(query)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load departments: {exc}") from exc
+
+    def get_job_roles(self) -> list[str]:
+        """Return distinct job roles currently present in OLTP."""
+        try:
+            rows = self.fetch_all(
+                "SELECT DISTINCT job_role FROM hr_oltp.employees ORDER BY job_role"
+            )
+            roles = [r["job_role"] for r in rows]
+            return roles or [
+                "Research Scientist",
+                "Laboratory Technician",
+                "Sales Executive",
+                "Sales Representative",
+                "Healthcare Representative",
+                "Manufacturing Director",
+                "Research Director",
+                "Human Resources",
+                "Manager",
+            ]
+        except Exception as exc:
+            raise RuntimeError(f"Failed to fetch job roles: {exc}") from exc
+
+    def generate_next_emp_code(self) -> str:
+        """Generate the next sequential employee code (e.g. EMP26001)."""
+        try:
+            row = self.fetch_one("SELECT COALESCE(MAX(employee_id), 0) + 1 AS next_id FROM hr_oltp.employees")
+            next_id = int(row["next_id"]) if row else 1
+            return f"EMP{next_id:05d}"
+        except Exception as exc:
+            raise RuntimeError(f"Failed to generate employee code: {exc}") from exc
+
+    def search_employees(self, search_term: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        """Search employees in OLTP with department info."""
+        try:
+            term = search_term.strip()
+            base_select = """
+                SELECT
+                    e.employee_id,
+                    e.emp_code,
+                    CONCAT(e.first_name, ' ', e.last_name) AS full_name,
+                    e.first_name,
+                    e.last_name,
+                    e.email,
+                    e.department_id,
+                    d.department_name,
+                    e.job_role,
+                    e.job_level,
+                    e.monthly_income,
+                    e.overtime,
+                    e.attrition_flag,
+                    e.hire_date
+                FROM hr_oltp.employees e
+                JOIN hr_oltp.departments d ON e.department_id = d.department_id
+            """
+            # Separate fast PK-ordered path when no search term is typed
+            if not term:
+                query = f"{base_select} ORDER BY e.employee_id DESC LIMIT %s"
+                return self.fetch_all(query, (int(limit),))
+
+            like = f"%{term}%"
+            query = f"""
+                {base_select}
+                WHERE e.emp_code LIKE %s
+                   OR CONCAT(e.first_name, ' ', e.last_name) LIKE %s
+                   OR e.email LIKE %s
+                ORDER BY e.employee_id DESC
+                LIMIT %s
+            """
+            return self.fetch_all(query, (like, like, like, int(limit)))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to search employees: {exc}") from exc
+
+    def get_employee_by_id(self, employee_id: int) -> dict[str, Any] | None:
+        """Fetch a single employee's current OLTP details."""
+        try:
+            query = """
+                SELECT
+                    e.*,
+                    d.department_name
+                FROM hr_oltp.employees e
+                JOIN hr_oltp.departments d ON e.department_id = d.department_id
+                WHERE e.employee_id = %s
+            """
+            return self.fetch_one(query, (int(employee_id),))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to fetch employee {employee_id}: {exc}") from exc
+
+    def onboard_employee(self, emp: Employee) -> int:
+        """Onboard a new employee to OLTP and create initial SCD Type 2 row in DW."""
+        emp.validate()
+        try:
+            args = (
+                emp.emp_code.strip(),
+                emp.first_name.strip(),
+                emp.last_name.strip(),
+                emp.email.strip(),
+                emp.gender,
+                int(emp.age),
+                emp.education_field,
+                emp.hire_date,
+                int(emp.department_id),
+                emp.job_role,
+                int(emp.job_level),
+                float(emp.monthly_income),
+                emp.overtime,
+                0,
+            )
+            result = self.call_procedure("hr_dw.sp_onboard_employee", args)
+            new_emp_id = int(result[-1])
+            emp.employee_id = new_emp_id
+            return new_emp_id
+        except Exception as exc:
+            raise RuntimeError(f"Failed to onboard employee: {exc}") from exc
+
+    def update_employee_scd2(
+        self,
+        employee_id: int,
+        new_department_id: int,
+        new_job_role: str,
+        new_job_level: int,
+        new_monthly_income: float,
+        new_overtime: str = "No",
+        new_attrition_flag: int = 0,
+    ) -> None:
+        """Update OLTP employee and trigger SCD Type 2 versioning in hr_dw.Dim_Employee."""
+        # Business validation before hitting MySQL; the stored procedure handles the transaction
+        if float(new_monthly_income) < 500 or float(new_monthly_income) > 1_000_000:
+            raise ValueError("Monthly income must be between $500 and $1,000,000.")
+        if not (1 <= int(new_job_level) <= 5):
+            raise ValueError("Job level must be between 1 and 5.")
+        try:
+            args = (
+                int(employee_id),
+                int(new_department_id),
+                new_job_role.strip(),
+                int(new_job_level),
+                float(new_monthly_income),
+                new_overtime,
+                int(new_attrition_flag),
+            )
+            self.call_procedure("hr_dw.sp_update_employee_scd2", args)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to execute SCD Type 2 update: {exc}") from exc
+
+    def get_scd2_history(self, employee_id: int) -> pd.DataFrame:
+        """Return full SCD Type 2 version history for an employee from Dim_Employee."""
+        try:
+            query = """
+                SELECT
+                    emp_sk,
+                    emp_nk,
+                    emp_code,
+                    full_name,
+                    department_name,
+                    job_role,
+                    job_level,
+                    monthly_income,
+                    attrition_flag,
+                    start_date,
+                    end_date,
+                    is_current
+                FROM hr_dw.Dim_Employee
+                WHERE emp_nk = %s
+                ORDER BY start_date ASC, emp_sk ASC
+            """
+            return self.fetch_dataframe(query, (int(employee_id),))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to fetch SCD2 history: {exc}") from exc
+
+    def get_employees_with_history(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List employees who have multiple SCD Type 2 versions for easy inspection."""
+        try:
+            query = """
+                SELECT
+                    de.emp_nk AS employee_id,
+                    MAX(de.emp_code) AS emp_code,
+                    MAX(de.full_name) AS full_name,
+                    COUNT(*) AS version_count
+                FROM hr_dw.Dim_Employee de
+                GROUP BY de.emp_nk
+                HAVING COUNT(*) > 1
+                ORDER BY version_count DESC, employee_id DESC
+                LIMIT %s
+            """
+            return self.fetch_all(query, (int(limit),))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to fetch employees with SCD2 history: {exc}") from exc
+
+
+class ProjectManager(DatabaseConnection):
+    """Handles OLTP projects and employee-project assignments."""
+
+    def get_projects(self, department_id: int | None = None) -> list[dict[str, Any]]:
+        """Return all projects, optionally filtered by department."""
+        try:
+            if department_id is not None:
+                query = """
+                    SELECT p.*, d.department_name
+                    FROM hr_oltp.projects p
+                    JOIN hr_oltp.departments d ON p.department_id = d.department_id
+                    WHERE p.department_id = %s
+                    ORDER BY p.project_id DESC
+                """
+                return self.fetch_all(query, (int(department_id),))
+            query = """
+                SELECT p.*, d.department_name
+                FROM hr_oltp.projects p
+                JOIN hr_oltp.departments d ON p.department_id = d.department_id
+                ORDER BY p.project_id DESC
+            """
+            return self.fetch_all(query)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load projects: {exc}") from exc
+
+    def generate_next_project_code(self) -> str:
+        """Generate the next sequential project code."""
+        try:
+            row = self.fetch_one("SELECT COALESCE(MAX(project_id), 0) + 1 AS next_id FROM hr_oltp.projects")
+            next_id = int(row["next_id"]) if row else 1
+            return f"PRJ-ENT-{next_id:03d}"
+        except Exception as exc:
+            raise RuntimeError(f"Failed to generate project code: {exc}") from exc
+
+    def create_project(self, project: Project) -> int:
+        """Create a project in OLTP and sync Dim_Project in DW."""
+        project.validate()
+        try:
+            query = """
+                INSERT INTO hr_oltp.projects (
+                    project_code, project_name, department_id, start_date, end_date, status
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+            """
+            project_id = self.insert_and_get_id(
+                query,
+                (
+                    project.project_code.strip(),
+                    project.project_name.strip(),
+                    int(project.department_id),
+                    project.start_date,
+                    project.end_date,
+                    project.status,
+                ),
+            )
+            self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
+            project.project_id = project_id
+            return project_id
+        except Exception as exc:
+            raise RuntimeError(f"Failed to create project: {exc}") from exc
+
+    def assign_employee(
+        self,
+        employee_id: int,
+        project_id: int,
+        role_on_project: str,
+        allocation_pct: int,
+        assigned_date: date,
+    ) -> None:
+        """Assign or update an employee's project allocation in OLTP."""
+        if not re.match(r"^[A-Za-z][A-Za-z\s\-/&]{1,59}$", role_on_project.strip()):
+            raise ValueError(
+                "Role on Project must be 2-60 characters and contain letters only (no numbers)."
+            )
+        if not (10 <= int(allocation_pct) <= 100):
+            raise ValueError("Allocation percentage must be between 10 and 100.")
+        try:
+            query = """
+                INSERT INTO hr_oltp.assignments (
+                    employee_id, project_id, role_on_project, allocation_pct, assigned_date
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    role_on_project = VALUES(role_on_project),
+                    allocation_pct = VALUES(allocation_pct),
+                    assigned_date = VALUES(assigned_date)
+            """
+            self.execute_query(
+                query,
+                (
+                    int(employee_id),
+                    int(project_id),
+                    role_on_project.strip(),
+                    int(allocation_pct),
+                    assigned_date,
+                ),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Failed to assign employee to project: {exc}") from exc
+
+
+class ReviewManager(DatabaseConnection):
+    """Handles OLTP performance review submission and DW fact sync."""
+
+    def submit_review(self, review: Review) -> int:
+        """Insert a performance review into OLTP and sync to Fact_PerformanceReviews."""
+        review.validate()
+        try:
+            query = """
+                INSERT INTO hr_oltp.performance_reviews (
+                    employee_id, project_id, review_date, performance_score,
+                    job_satisfaction, work_life_balance, reviewer_notes, is_synced_to_dw
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 0)
+            """
+            review_id = self.insert_and_get_id(
+                query,
+                (
+                    int(review.employee_id),
+                    int(review.project_id),
+                    review.review_date,
+                    float(review.performance_score),
+                    int(review.job_satisfaction),
+                    int(review.work_life_balance),
+                    review.reviewer_notes.strip(),
+                ),
+            )
+            self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
+            review.review_id = review_id
+            return review_id
+        except Exception as exc:
+            raise RuntimeError(f"Failed to submit performance review: {exc}") from exc
+
+
+class AnalyticsManager(DatabaseConnection):
+    """Executes analytical OLAP queries directly against the hr_dw Star Schema."""
+
+    def get_available_years(self) -> list[int]:
+        """Return distinct review years in the Data Warehouse."""
+        try:
+            rows = self.fetch_all(
+                """
+                SELECT DISTINCT dt.year
+                FROM hr_dw.Fact_PerformanceReviews f
+                JOIN hr_dw.Dim_Date dt ON f.date_sk = dt.date_sk
+                ORDER BY dt.year ASC
+                """
+            )
+            return [int(r["year"]) for r in rows]
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load years: {exc}") from exc
+
+    def get_kpi_summary(self, department_name: str = "All") -> dict[str, Any]:
+        """Return headline executive KPIs from Dim_Employee (current) & Fact table."""
+        try:
+            dept_filter = department_name != "All"
+            dept_clause = "AND department_name = %s" if dept_filter else ""
+            emp_params = (department_name,) * 4 if dept_filter else ()
+            # Combine current KPIs and historical SCD2 count into a single Dim_Employee scan
+            emp_row = self.fetch_one(
+                f"""
+                SELECT
+                    SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END) AS total_employees,
+                    ROUND(
+                        100.0 * SUM(CASE WHEN is_current = 1 {dept_clause} AND attrition_flag = 1 THEN 1 ELSE 0 END)
+                        / NULLIF(SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END), 0),
+                        2
+                    ) AS attrition_rate,
+                    ROUND(AVG(CASE WHEN is_current = 1 {dept_clause} THEN monthly_income END), 2) AS avg_monthly_income,
+                    SUM(CASE WHEN is_current = 0 THEN 1 ELSE 0 END) AS scd_historical_versions
+                FROM hr_dw.Dim_Employee
+                """,
+                emp_params,
+            )
+
+            if dept_filter:
+                fact_row = self.fetch_one(
+                    """
+                    SELECT
+                        COUNT(*) AS total_reviews,
+                        ROUND(AVG(f.performance_score), 2) AS avg_performance_score
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                    WHERE dd.department_name = %s
+                    """,
+                    (department_name,),
+                )
+            else:
+                fact_row = self.fetch_one(
+                    """
+                    SELECT
+                        COUNT(*) AS total_reviews,
+                        ROUND(AVG(performance_score), 2) AS avg_performance_score
+                    FROM hr_dw.Fact_PerformanceReviews
+                    """
+                )
+
+            return {
+                "total_employees": int(emp_row["total_employees"] or 0) if emp_row else 0,
+                "attrition_rate": float(emp_row["attrition_rate"] or 0.0) if emp_row else 0.0,
+                "avg_monthly_income": float(emp_row["avg_monthly_income"] or 0.0) if emp_row else 0.0,
+                "total_reviews": int(fact_row["total_reviews"] or 0) if fact_row else 0,
+                "avg_performance_score": float(fact_row["avg_performance_score"] or 0.0) if fact_row else 0.0,
+                "scd_historical_versions": int(emp_row["scd_historical_versions"] or 0) if emp_row else 0,
+            }
+        except Exception as exc:
+            raise RuntimeError(f"Failed to compute KPIs: {exc}") from exc
+
+    def get_yoy_performance_trends(self, department_name: str = "All") -> pd.DataFrame:
+        """Query Year-over-Year performance score trends using CTE + LAG()."""
+        try:
+            where_clause = "WHERE dd.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                WITH yearly_dept_perf AS (
+                    SELECT
+                        dt.year,
+                        dd.department_name,
+                        ROUND(AVG(f.performance_score), 3) AS avg_performance_score,
+                        ROUND(AVG(f.job_satisfaction), 2) AS avg_satisfaction,
+                        COUNT(*) AS total_reviews
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Date dt ON f.date_sk = dt.date_sk
+                    JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                    {where_clause}
+                    GROUP BY dt.year, dd.department_name
+                )
+                SELECT
+                    year,
+                    department_name,
+                    avg_performance_score,
+                    LAG(avg_performance_score) OVER (
+                        PARTITION BY department_name ORDER BY year
+                    ) AS prev_year_score,
+                    ROUND(
+                        avg_performance_score - LAG(avg_performance_score) OVER (
+                            PARTITION BY department_name ORDER BY year
+                        ), 3
+                    ) AS yoy_change,
+                    avg_satisfaction,
+                    total_reviews
+                FROM yearly_dept_perf
+                ORDER BY year ASC, department_name ASC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load YoY performance trends: {exc}") from exc
+
+    def get_top_performers_by_department(
+        self, department_name: str = "All", top_n: int = 10
+    ) -> pd.DataFrame:
+        """Query top-performing active employees per department using DENSE_RANK()."""
+        # Join reviews -> de_hist -> de_curr via emp_nk so employees keep prior review history
+        # even after changing departments/roles in SCD Type 2.
+        try:
+            dept_filter = "AND de_curr.department_name = %s" if department_name != "All" else ""
+            params: list[Any] = [department_name] if department_name != "All" else []
+            params.append(int(top_n))
+            query = f"""
+                WITH emp_avg_scores AS (
+                    SELECT
+                        de_curr.emp_nk,
+                        de_curr.emp_code,
+                        de_curr.full_name,
+                        de_curr.department_name,
+                        de_curr.job_role,
+                        ROUND(AVG(f.performance_score), 3) AS avg_score,
+                        COUNT(f.review_sk) AS review_count
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Employee de_hist ON f.emp_sk = de_hist.emp_sk
+                    JOIN hr_dw.Dim_Employee de_curr
+                        ON de_curr.emp_nk = de_hist.emp_nk
+                       AND de_curr.is_current = 1
+                       AND de_curr.attrition_flag = 0
+                    WHERE 1 = 1 {dept_filter}
+                    GROUP BY
+                        de_curr.emp_nk, de_curr.emp_code, de_curr.full_name,
+                        de_curr.department_name, de_curr.job_role
+                ),
+                ranked_employees AS (
+                    SELECT
+                        *,
+                        DENSE_RANK() OVER (
+                            PARTITION BY department_name
+                            ORDER BY avg_score DESC, review_count DESC
+                        ) AS dept_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY department_name
+                            ORDER BY avg_score DESC, review_count DESC, emp_nk ASC
+                        ) AS row_cap
+                    FROM emp_avg_scores
+                )
+                SELECT
+                    dept_rank,
+                    department_name,
+                    emp_code,
+                    full_name,
+                    job_role,
+                    avg_score,
+                    review_count
+                FROM ranked_employees
+                WHERE dept_rank <= %s AND row_cap <= %s
+                ORDER BY department_name ASC, dept_rank ASC, emp_code ASC
+            """
+            params.append(int(top_n))
+            return self.fetch_dataframe(query, tuple(params))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load top performers: {exc}") from exc
+
+    def get_attrition_risk_analysis(self, department_name: str = "All") -> pd.DataFrame:
+        """Query attrition rate by department and overtime status using CTEs."""
+        try:
+            dept_filter = "AND de_curr.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                WITH latest_emp_review AS (
+                    SELECT
+                        de_curr.emp_nk,
+                        de_curr.department_name,
+                        de_curr.overtime,
+                        de_curr.attrition_flag,
+                        de_curr.monthly_income,
+                        f.job_satisfaction,
+                        f.work_life_balance,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY de_curr.emp_nk ORDER BY f.date_sk DESC
+                        ) AS rn
+                    FROM hr_dw.Dim_Employee de_curr
+                    LEFT JOIN hr_dw.Dim_Employee de_hist
+                        ON de_hist.emp_nk = de_curr.emp_nk
+                    LEFT JOIN hr_dw.Fact_PerformanceReviews f
+                        ON f.emp_sk = de_hist.emp_sk
+                    WHERE de_curr.is_current = 1 {dept_filter}
+                )
+                SELECT
+                    department_name,
+                    overtime,
+                    COUNT(*) AS headcount,
+                    SUM(attrition_flag) AS attrition_count,
+                    ROUND(100.0 * SUM(attrition_flag) / NULLIF(COUNT(*), 0), 2) AS attrition_rate_pct,
+                    ROUND(AVG(monthly_income), 2) AS avg_monthly_income,
+                    ROUND(AVG(job_satisfaction), 2) AS avg_job_satisfaction
+                FROM latest_emp_review
+                WHERE rn = 1 OR rn IS NULL
+                GROUP BY department_name, overtime
+                ORDER BY attrition_rate_pct DESC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load attrition analysis: {exc}") from exc
+
+    def get_project_bottleneck_analysis(self, department_name: str = "All") -> pd.DataFrame:
+        """Analyze project workload (allocation %) vs performance & delivery status."""
+        try:
+            where_clause = "WHERE dd.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                SELECT
+                    dp.project_code,
+                    dp.project_name,
+                    dp.status,
+                    COUNT(DISTINCT f.emp_sk) AS staff_count,
+                    COUNT(f.review_sk) AS review_count,
+                    ROUND(AVG(f.allocation_pct), 1) AS avg_allocation_pct,
+                    ROUND(AVG(f.performance_score), 2) AS avg_performance_score,
+                    ROUND(AVG(f.work_life_balance), 2) AS avg_work_life_balance
+                FROM hr_dw.Fact_PerformanceReviews f
+                JOIN hr_dw.Dim_Project dp ON f.project_sk = dp.project_sk
+                JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                {where_clause}
+                GROUP BY dp.project_sk, dp.project_code, dp.project_name, dp.status
+                ORDER BY avg_allocation_pct DESC, avg_performance_score ASC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load project bottleneck analysis: {exc}") from exc
