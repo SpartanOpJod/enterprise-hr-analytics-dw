@@ -144,3 +144,31 @@ JOIN hr_oltp.employees e ON e.emp_code = s.emp_code
 JOIN hr_oltp.projects p ON p.project_code = s.project_code
 WHERE s.review_date IS NOT NULL
   AND s.performance_score IS NOT NULL;
+
+-- 6. Populate OLAP Dimensions (Dim_Department, Dim_Project, and calendar Dim_Date)
+INSERT INTO hr_dw.Dim_Department (dept_nk, department_name, location, budget)
+SELECT department_id, department_name, location, budget
+FROM hr_oltp.departments;
+
+INSERT INTO hr_dw.Dim_Project (project_nk, project_code, project_name, status, start_date, end_date)
+SELECT project_id, project_code, project_name, status, start_date, end_date
+FROM hr_oltp.projects;
+
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO hr_dw.Dim_Date (date_sk, full_date, year, quarter, month, month_name, day)
+WITH RECURSIVE date_spine AS (
+    SELECT DATE('2018-01-01') AS dt
+    UNION ALL
+    SELECT DATE_ADD(dt, INTERVAL 1 DAY)
+    FROM date_spine
+    WHERE dt < '2030-12-31'
+)
+SELECT
+    CAST(DATE_FORMAT(dt, '%Y%m%d') AS UNSIGNED) AS date_sk,
+    dt AS full_date,
+    YEAR(dt) AS year,
+    QUARTER(dt) AS quarter,
+    MONTH(dt) AS month,
+    MONTHNAME(dt) AS month_name,
+    DAY(dt) AS day
+FROM date_spine;
