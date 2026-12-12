@@ -118,3 +118,87 @@ class DataSynthesizer:
 
         hire_start = date(2020, 1, 5)
         hire_offsets = self.rng.integers(0, 700, size=n)
+
+        # ~25% of employees receive a historical SCD2 state change (2023 or 2024)
+        change_flags = self.rng.random(size=n) < 0.25
+        change_kinds = self.rng.choice(
+            ["PROMOTION", "TRANSFER", "SALARY_REVISION"],
+            size=n,
+            p=[0.40, 0.30, 0.30],
+        )
+        change_date_choices = [date(2023, 7, 15), date(2024, 1, 15), date(2024, 7, 15)]
+        change_date_idx = self.rng.integers(0, len(change_date_choices), size=n)
+
+        review_years = [2022, 2023, 2024, 2025]
+        rows: list[tuple] = []
+
+        for i in range(n):
+            row = sampled.iloc[i]
+            emp_code = f"EMP{i + 1:05d}"
+            f_name = str(first_names[i])
+            l_name = str(last_names[i])
+            email = (
+                f"{self._sanitize_slug(f_name)}.{self._sanitize_slug(l_name)}"
+                f".{i + 1}@enterprise.com"
+            )
+            gender = str(row["Gender"])
+            age = int(np.clip(int(row["Age"]) + int(self.rng.integers(-2, 3)), 21, 64))
+            edu_field = str(row["EducationField"])
+            hire_dt = hire_start + timedelta(days=int(hire_offsets[i]))
+
+            init_dept = str(row["Department"])
+            init_role = str(row["JobRole"])
+            init_level = int(row["JobLevel"])
+            income_jitter = float(self.rng.uniform(0.92, 1.08))
+            init_income = round(max(2200.0, float(row["MonthlyIncome"]) * income_jitter), 2)
+            overtime = str(row["OverTime"])
+            attrition_flag = 1 if str(row["Attrition"]).strip().lower() == "yes" else 0
+
+            base_perf = float(row["PerformanceRating"])
+            base_sat = int(row["JobSatisfaction"])
+            base_wlb = int(row["WorkLifeBalance"])
+
+            # Assign a primary project in initial department
+            dept_projects = PROJECT_CATALOG[init_dept]
+            proj_code, proj_name, proj_status = dept_projects[
+                int(self.rng.integers(0, len(dept_projects)))
+            ]
+            alloc_pct = int(
+                self.rng.choice([50, 75, 100] if proj_status == "Delayed" else [25, 50, 75])
+            )
+
+            has_change = bool(change_flags[i])
+            chg_date = change_date_choices[int(change_date_idx[i])] if has_change else None
+            chg_kind = str(change_kinds[i]) if has_change else ""
+
+            new_dept = init_dept
+            new_role = init_role
+            new_level = init_level
+            new_income = init_income
+            new_proj_code, new_proj_name, new_proj_status = proj_code, proj_name, proj_status
+
+            if has_change:
+                if chg_kind == "TRANSFER":
+                    target_dept, target_role = TRANSFER_TARGETS[init_dept]
+                    new_dept = target_dept
+                    new_role = target_role
+                    new_income = round(init_income * float(self.rng.uniform(1.04, 1.12)), 2)
+                    t_projects = PROJECT_CATALOG[new_dept]
+                    new_proj_code, new_proj_name, new_proj_status = t_projects[
+                        int(self.rng.integers(0, len(t_projects)))
+                    ]
+                elif chg_kind == "PROMOTION":
+                    if init_role in ROLE_PROMOTION_MAP:
+                        new_dept, new_role = ROLE_PROMOTION_MAP[init_role]
+                    new_level = min(5, init_level + 1)
+                    new_income = round(init_income * float(self.rng.uniform(1.15, 1.25)), 2)
+                else:  # SALARY_REVISION
+                    new_income = round(init_income * float(self.rng.uniform(1.08, 1.18)), 2)
+
+                # Emit explicit historical SCD2 transition snapshot (no duplicate review)
+                rows.append((
+                    emp_code, f_name, l_name, email, gender, age, edu_field, hire_dt,
+                    new_dept, new_role, new_level, new_income, overtime, attrition_flag,
+                    new_proj_code, new_proj_name, new_proj_status, alloc_pct,
+                    None, None, None, None, chg_date, chg_kind,
+                ))
