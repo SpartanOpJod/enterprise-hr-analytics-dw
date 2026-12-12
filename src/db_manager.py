@@ -109,3 +109,98 @@ class DatabaseConnection:
                 "dw_database": dw_database,
                 "staging_database": staging_database,
             }
+
+    @classmethod
+    def _get_pool(cls) -> MySQLConnectionPool:
+        """Create or return the Singleton MySQLConnectionPool."""
+        with DatabaseConnection._lock:
+            if DatabaseConnection._pool is not None:
+                return DatabaseConnection._pool
+
+            cfg = DatabaseConnection._load_config()
+            host = str(cfg["host"])
+            # Disable SSL on local loopback to prevent localhost TLS handshake errors in Streamlit
+            is_local = host.lower() in {"localhost", "127.0.0.1", "::1"}
+            ssl_env = os.getenv("MYSQL_SSL_DISABLED", "").strip().lower()
+            ssl_disabled = (
+                ssl_env in {"1", "true", "yes"}
+                if ssl_env
+                else is_local
+            )
+
+            pool_size = int(os.getenv("MYSQL_POOL_SIZE", "6" if is_local else "2"))
+            pool_kwargs: dict[str, Any] = {
+                "pool_name": "hr_dw_pool",
+                "pool_size": pool_size,
+                "pool_reset_session": False,
+                "host": host,
+                "port": int(cfg["port"]),
+                "user": cfg["user"],
+                "password": cfg["password"],
+                "autocommit": True,
+                "ssl_disabled": ssl_disabled,
+                "connection_timeout": 15 if is_local else 30,
+            }
+            last_exc: MySQLError | None = None
+            for attempt in range(2):
+                try:
+                    DatabaseConnection._pool = MySQLConnectionPool(**pool_kwargs)
+                    return DatabaseConnection._pool
+                except MySQLError as exc:
+                    last_exc = exc
+                    if attempt == 0 and getattr(exc, "errno", None) in _TRANSIENT_ERRNOS:
+                        time.sleep(1.0)
+                        continue
+                    raise ConnectionError(f"Unable to connect to MySQL server: {exc}") from exc
+            raise ConnectionError(f"Unable to connect to MySQL server: {last_exc}")
+
+    def get_connection(
+        self, use_database: bool = True, verify_alive: bool = True
+    ) -> PooledMySQLConnection:
+        """Borrow a live connection from the Singleton pool (caller should close it)."""
+        for attempt in range(2):
+            try:
+                conn = self._get_pool().get_connection()
+                if verify_alive and not conn.is_connected():
+                    conn.reconnect(attempts=2, delay=1)
+                if use_database and self._default_db:
+                    conn.database = self._default_db
+                return conn
+            except MySQLError as exc:
+                if attempt == 0 and getattr(exc, "errno", None) in _TRANSIENT_ERRNOS:
+                    self.close_connection()
+                    time.sleep(0.5)
+                    continue
+                raise ConnectionError(f"Unable to get MySQL connection: {exc}") from exc
+        raise ConnectionError("Unable to get MySQL connection after retry.")
+
+    @contextmanager
+    def _connection_ctx(
+        self, use_database: bool = False, verify_alive: bool = True
+    ) -> Iterator[PooledMySQLConnection]:
+        """Context manager that borrows a pooled connection and always returns it."""
+        conn = self.get_connection(use_database=use_database, verify_alive=verify_alive)
+        try:
+            yield conn
+        finally:
+            try:
+                conn.close()
+            except MySQLError:
+                pass
+
+    @classmethod
+    def close_connection(cls) -> None:
+        """Reset the Singleton pool."""
+        with DatabaseConnection._lock:
+            DatabaseConnection._pool = None
+
+    def test_connection(self) -> bool:
+        """Verify MySQL connectivity."""
+        try:
+            with self._connection_ctx(use_database=False) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+            return True
+        except Exception:
+            return False
