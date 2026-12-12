@@ -201,3 +201,86 @@ BEGIN
 
     COMMIT;
 END //
+
+-- 3. Incremental sync for new projects, calendar dates, and newly submitted reviews
+CREATE PROCEDURE sp_sync_oltp_to_dw()
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+
+    -- Sync any new or updated departments
+    INSERT INTO hr_dw.Dim_Department (dept_nk, department_name, location, budget)
+    SELECT d.department_id, d.department_name, d.location, d.budget
+    FROM hr_oltp.departments d
+    ON DUPLICATE KEY UPDATE
+        department_name = VALUES(department_name),
+        location = VALUES(location),
+        budget = VALUES(budget);
+
+    -- Sync any new or updated projects
+    INSERT INTO hr_dw.Dim_Project (project_nk, project_code, project_name, status, start_date, end_date)
+    SELECT p.project_id, p.project_code, p.project_name, p.status, p.start_date, p.end_date
+    FROM hr_oltp.projects p
+    ON DUPLICATE KEY UPDATE
+        project_name = VALUES(project_name),
+        status = VALUES(status),
+        end_date = VALUES(end_date);
+
+    -- Ensure all review dates exist in Dim_Date
+    INSERT IGNORE INTO hr_dw.Dim_Date (date_sk, full_date, year, quarter, month, month_name, day)
+    SELECT DISTINCT
+        CAST(DATE_FORMAT(pr.review_date, '%Y%m%d') AS UNSIGNED),
+        pr.review_date,
+        YEAR(pr.review_date),
+        QUARTER(pr.review_date),
+        MONTH(pr.review_date),
+        MONTHNAME(pr.review_date),
+        DAY(pr.review_date)
+    FROM hr_oltp.performance_reviews pr
+    WHERE pr.is_synced_to_dw = 0;
+
+    -- Load unsynced performance reviews into Fact_PerformanceReviews
+    INSERT INTO hr_dw.Fact_PerformanceReviews (
+        review_nk, emp_sk, dept_sk, project_sk, date_sk,
+        performance_score, job_satisfaction, work_life_balance,
+        salary_at_review, allocation_pct
+    )
+    SELECT
+        pr.review_id,
+        de.emp_sk,
+        dd.dept_sk,
+        dp.project_sk,
+        ddt.date_sk,
+        pr.performance_score,
+        pr.job_satisfaction,
+        pr.work_life_balance,
+        de.monthly_income,
+        COALESCE(a.allocation_pct, 50)
+    FROM hr_oltp.performance_reviews pr
+    JOIN hr_dw.Dim_Employee de
+        ON de.emp_nk = pr.employee_id
+       AND de.is_current = 1
+    JOIN hr_dw.Dim_Department dd
+        ON dd.department_name = de.department_name
+    JOIN hr_dw.Dim_Project dp
+        ON dp.project_nk = pr.project_id
+    JOIN hr_dw.Dim_Date ddt
+        ON ddt.full_date = pr.review_date
+    LEFT JOIN hr_oltp.assignments a
+        ON a.employee_id = pr.employee_id
+       AND a.project_id = pr.project_id
+    WHERE pr.is_synced_to_dw = 0;
+
+    UPDATE hr_oltp.performance_reviews
+    SET is_synced_to_dw = 1
+    WHERE is_synced_to_dw = 0;
+
+    COMMIT;
+END //
+
+DELIMITER ;
