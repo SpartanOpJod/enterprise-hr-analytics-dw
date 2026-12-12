@@ -581,3 +581,151 @@ def render_hr_operations(
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
+
+    # Tab 3: Create projects (synced to Dim_Project) and manage OLTP allocations
+    with tab_project:
+        col_p1, col_p2 = st.columns(2)
+
+        with col_p1:
+            st.subheader("Create Project")
+            if flash_msg := st.session_state.pop("project_flash_msg", None):
+                st.success(flash_msg)
+            next_pcode = _cached_next_project_code(proj_mgr)
+            with st.form("create_project_form", clear_on_submit=True):
+                p_code = st.text_input("Project Code", value=next_pcode)
+                p_name = st.text_input("Project Name")
+                p_dept = _as_str(st.selectbox("Owning Department", dept_names, key="proj_dept"))
+                p_start = _as_date(st.date_input("Start Date", value=date.today()))
+                p_end = _as_date(
+                    st.date_input("Target End Date", value=date(date.today().year + 1, 6, 30))
+                )
+                p_status = _as_str(st.selectbox("Status", list(VALID_PROJECT_STATUSES)), "Active")
+
+                if st.form_submit_button("Create Project"):
+                    try:
+                        proj = Project(
+                            project_code=p_code,
+                            project_name=p_name,
+                            department_id=dept_name_to_id[p_dept],
+                            start_date=p_start,
+                            end_date=p_end,
+                            status=p_status,
+                        )
+                        pid = proj_mgr.create_project(proj)
+                        st.cache_data.clear()
+                        st.session_state["project_flash_msg"] = (
+                            f"Created project {proj.project_name} (ID={pid}) & synced Dim_Project."
+                        )
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
+
+        with col_p2:
+            st.subheader("Assign Employee to Project")
+            assign_search = st.text_input("Filter Employee (Code/Name)", key="assign_emp_search")
+            emp_matches = _cached_search_employees(emp_mgr, assign_search.strip(), limit=25)
+            projects = _cached_projects(proj_mgr)
+
+            if emp_matches and projects:
+                with st.form("assign_form"):
+                    emp_map = {
+                        f"{m['emp_code']} - {m['full_name']}": m["employee_id"] for m in emp_matches
+                    }
+                    proj_map = {
+                        f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]
+                        for p in projects
+                    }
+                    sel_emp = _as_str(st.selectbox("Employee", list(emp_map.keys())))
+                    sel_proj = _as_str(st.selectbox("Project", list(proj_map.keys())))
+                    role_on_proj = st.text_input("Role on Project", value="Lead Contributor")
+                    alloc = st.slider("Allocation %", min_value=10, max_value=100, value=50, step=5)
+                    assign_dt = _as_date(st.date_input("Assigned Date", value=date.today()))
+
+                    if st.form_submit_button("Assign to Project"):
+                        try:
+                            proj_mgr.assign_employee(
+                                employee_id=emp_map[sel_emp],
+                                project_id=proj_map[sel_proj],
+                                role_on_project=role_on_proj,
+                                allocation_pct=int(alloc),
+                                assigned_date=assign_dt,
+                            )
+                            st.cache_data.clear()
+                            st.success("Project assignment saved in OLTP.")
+                        except Exception as exc:
+                            st.error(str(exc))
+
+    # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
+    with tab_review:
+        st.subheader("Submit Performance Review (OLTP -> Fact_PerformanceReviews)")
+        rev_search = st.text_input("Find Employee (Code/Name)", key="rev_emp_search")
+        rev_matches = _cached_search_employees(emp_mgr, rev_search.strip(), limit=25)
+        projects = _cached_projects(proj_mgr)
+
+        if rev_matches and projects:
+            with st.form("review_form", clear_on_submit=True):
+                emp_map = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']})": m["employee_id"]
+                    for m in rev_matches
+                }
+                proj_map = {
+                    f"{p['project_code']} - {p['project_name']}": p["project_id"]
+                    for p in projects
+                }
+                c1, c2, c3 = st.columns(3)
+                sel_emp = _as_str(c1.selectbox("Employee", list(emp_map.keys())))
+                sel_proj = _as_str(c2.selectbox("Project", list(proj_map.keys())))
+                rev_dt = _as_date(c3.date_input("Review Date", value=date.today()))
+
+                c4, c5, c6 = st.columns(3)
+                perf_score = c4.slider("Performance Score", 1.0, 5.0, 4.0, 0.1)
+                job_sat = c5.slider("Job Satisfaction (1-4)", 1, 4, 3)
+                wlb = c6.slider("Work-Life Balance (1-4)", 1, 4, 3)
+
+                notes = st.text_input("Reviewer Notes", value="Quarterly performance evaluation")
+
+                if st.form_submit_button("Submit Review"):
+                    try:
+                        rev = Review(
+                            employee_id=emp_map[sel_emp],
+                            project_id=proj_map[sel_proj],
+                            review_date=rev_dt,
+                            performance_score=float(perf_score),
+                            job_satisfaction=int(job_sat),
+                            work_life_balance=int(wlb),
+                            reviewer_notes=notes,
+                        )
+                        rid = rev_mgr.submit_review(rev)
+                        st.cache_data.clear()
+                        st.success(
+                            f"Review ID={rid} ({rev.performance_tier()}) saved to OLTP and synced to Fact_PerformanceReviews!"
+                        )
+                    except Exception as exc:
+                        st.error(str(exc))
+
+
+def main() -> None:
+    emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
+    is_ready = render_connection_sidebar(emp_mgr)
+
+    page = st.sidebar.radio(
+        "Navigation",
+        ["Analytics Dashboard", "HR Operations & SCD Type 2"],
+    )
+
+    if not is_ready:
+        st.title("Enterprise Employee Analytics & Data Warehouse")
+        st.warning(
+            "Database is not ready yet. Ensure MySQL 8.0 is running on port 3306, configure `.env` "
+            "(or enter credentials in the sidebar), and run `python data/synthesizer.py` to populate the schemas."
+        )
+        return
+
+    if page == "Analytics Dashboard":
+        render_analytics_dashboard(emp_mgr, analytics_mgr)
+    else:
+        render_hr_operations(emp_mgr, proj_mgr, rev_mgr)
+
+
+if __name__ == "__main__":
+    main()
