@@ -294,3 +294,75 @@ def render_analytics_dashboard(
         st.info("No top-performer records found.")
 
     st.divider()
+
+    # 3. Attrition Risk & Project Bottleneck Analysis
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.subheader("3a. Attrition Risk Analysis")
+        if not attr_df.empty:
+            attr_chart = style_dark_chart(
+                alt.Chart(attr_df)
+                .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                .encode(
+                    x=alt.X("department_name:N", title="Department", axis=alt.Axis(labelAngle=-15)),
+                    y=alt.Y("attrition_rate_pct:Q", title="Attrition Rate (%)"),
+                    color=alt.Color(
+                        "overtime:N",
+                        title="Overtime",
+                        scale=alt.Scale(domain=["No", "Yes"], range=OVERTIME_PALETTE),
+                    ),
+                    xOffset="overtime:N",
+                    tooltip=[
+                        "department_name",
+                        "overtime",
+                        "headcount",
+                        "attrition_count",
+                        "attrition_rate_pct",
+                        "avg_job_satisfaction",
+                    ],
+                )
+                .properties(height=310)
+            )
+            st.altair_chart(attr_chart, theme=None, use_container_width=True)
+            st.dataframe(attr_df, use_container_width=True, hide_index=True)
+
+    with col_right:
+        st.subheader("3b. Project Bottleneck Analysis")
+        if not proj_df.empty:
+            proj_chart = style_dark_chart(
+                alt.Chart(proj_df)
+                .mark_circle(size=160, opacity=0.9)
+                .encode(
+                    x=alt.X(
+                        "avg_allocation_pct:Q",
+                        title="Avg Allocation (%)",
+                        scale=alt.Scale(zero=False),
+                    ),
+                    y=alt.Y(
+                        "avg_performance_score:Q",
+                        title="Avg Performance Score",
+                        scale=alt.Scale(zero=False),
+                    ),
+                    color=alt.Color(
+                        "status:N",
+                        title="Project Status",
+                        scale=alt.Scale(
+                            domain=["Active", "Completed", "Delayed", "On Hold"],
+                            range=STATUS_PALETTE,
+                        ),
+                    ),
+                    tooltip=[
+                        "project_code",
+                        "project_name",
+                        "status",
+                        "staff_count",
+                        "avg_allocation_pct",
+                        "avg_performance_score",
+                        "avg_work_life_balance",
+                    ],
+                )
+                .properties(height=310)
+            )
+            st.altair_chart(proj_chart, theme=None, use_container_width=True)
+            st.dataframe(proj_df, use_container_width=True, hide_index=True)
