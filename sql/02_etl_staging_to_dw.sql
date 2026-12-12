@@ -64,3 +64,83 @@ FROM project_base pb
 JOIN hr_oltp.departments d
     ON d.department_name = pb.department_name
 ORDER BY pb.project_code;
+
+-- 3. Load OLTP employees: ROW_NUMBER picks only the newest snapshot per emp_code
+INSERT INTO hr_oltp.employees (
+    emp_code, first_name, last_name, email, gender, age,
+    education_field, hire_date, department_id, job_role,
+    job_level, monthly_income, overtime, attrition_flag
+)
+WITH ranked_latest_emp AS (
+    SELECT
+        s.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY s.emp_code
+            ORDER BY s.effective_date DESC, s.stg_id DESC
+        ) AS rn
+    FROM hr_staging.stg_hr_events s
+)
+SELECT
+    r.emp_code,
+    r.first_name,
+    r.last_name,
+    r.email,
+    r.gender,
+    r.age,
+    r.education_field,
+    r.hire_date,
+    d.department_id,
+    r.job_role,
+    r.job_level,
+    r.monthly_income,
+    r.overtime,
+    r.attrition_flag
+FROM ranked_latest_emp r
+JOIN hr_oltp.departments d
+    ON d.department_name = r.department_name
+WHERE r.rn = 1
+ORDER BY r.emp_code;
+
+-- 4. Load OLTP employee-to-project assignments
+INSERT INTO hr_oltp.assignments (
+    employee_id, project_id, role_on_project, allocation_pct, assigned_date
+)
+WITH agg_assignments AS (
+    SELECT
+        s.emp_code,
+        s.project_code,
+        MAX(s.job_role) AS role_on_project,
+        MAX(s.allocation_pct) AS allocation_pct,
+        MIN(s.effective_date) AS assigned_date
+    FROM hr_staging.stg_hr_events s
+    GROUP BY s.emp_code, s.project_code
+)
+SELECT
+    e.employee_id,
+    p.project_id,
+    aa.role_on_project,
+    aa.allocation_pct,
+    aa.assigned_date
+FROM agg_assignments aa
+JOIN hr_oltp.employees e ON e.emp_code = aa.emp_code
+JOIN hr_oltp.projects p ON p.project_code = aa.project_code;
+
+-- 5. Load OLTP performance reviews (skips pure SCD2 transition rows where review_date is NULL)
+INSERT INTO hr_oltp.performance_reviews (
+    employee_id, project_id, review_date, performance_score,
+    job_satisfaction, work_life_balance, reviewer_notes, is_synced_to_dw
+)
+SELECT
+    e.employee_id,
+    p.project_id,
+    s.review_date,
+    s.performance_score,
+    s.job_satisfaction,
+    s.work_life_balance,
+    CONCAT('Periodic review under ', s.event_type) AS reviewer_notes,
+    1 AS is_synced_to_dw
+FROM hr_staging.stg_hr_events s
+JOIN hr_oltp.employees e ON e.emp_code = s.emp_code
+JOIN hr_oltp.projects p ON p.project_code = s.project_code
+WHERE s.review_date IS NOT NULL
+  AND s.performance_score IS NOT NULL;
