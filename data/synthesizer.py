@@ -306,3 +306,31 @@ class DataSynthesizer:
         t_load = time.perf_counter()
         db.execute_many(insert_sql, records, batch_size=5000)
         print(f"      Bulk loaded {len(records):,} rows in {time.perf_counter() - t_load:.2f}s.")
+
+        print("Step 4/5: Running SQL ETL (staging -> OLTP -> OLAP Star Schema)...")
+        t_etl = time.perf_counter()
+        db.execute_sql_file(PROJECT_ROOT / "sql" / "02_etl_staging_to_dw.sql")
+        print(f"          ETL completed in {time.perf_counter() - t_etl:.2f}s.")
+
+        print("Step 5/5: Installing stored procedures...")
+        db.execute_sql_file(PROJECT_ROOT / "sql" / "03_stored_procedures.sql")
+
+        counts = {
+            "staging_rows": db.fetch_one("SELECT COUNT(*) AS c FROM hr_staging.stg_hr_events")["c"],
+            "oltp_employees": db.fetch_one("SELECT COUNT(*) AS c FROM hr_oltp.employees")["c"],
+            "oltp_reviews": db.fetch_one("SELECT COUNT(*) AS c FROM hr_oltp.performance_reviews")["c"],
+            "dw_dim_emp_total": db.fetch_one("SELECT COUNT(*) AS c FROM hr_dw.Dim_Employee")["c"],
+            "dw_dim_emp_current": db.fetch_one(
+                "SELECT COUNT(*) AS c FROM hr_dw.Dim_Employee WHERE is_current = 1"
+            )["c"],
+            "dw_dim_emp_historical": db.fetch_one(
+                "SELECT COUNT(*) AS c FROM hr_dw.Dim_Employee WHERE is_current = 0"
+            )["c"],
+            "dw_fact_reviews": db.fetch_one(
+                "SELECT COUNT(*) AS c FROM hr_dw.Fact_PerformanceReviews"
+            )["c"],
+        }
+        print("\nPipeline Complete! Summary Row Counts:")
+        for key, val in counts.items():
+            print(f"  - {key}: {val:,}")
+        return counts
