@@ -68,3 +68,36 @@ TRANSFER_TARGETS: dict[str, tuple[str, str]] = {
     "Research & Development": ("Sales", "Sales Executive"),
     "Human Resources": ("Sales", "Sales Executive"),
 }
+
+
+class DataSynthesizer:
+    """Object-Oriented synthesizer scaling IBM HR data to 100k+ rows with SCD2 history."""
+
+    def __init__(
+        self,
+        source_csv: Path | None = None,
+        num_employees: int = 26000,
+        seed: int = 42,
+    ) -> None:
+        self.source_csv = source_csv or (
+            PROJECT_ROOT / "data" / "WA_Fn-UseC_-HR-Employee-Attrition.csv"
+        )
+        self.num_employees = num_employees
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+        self.fake = Faker()
+        Faker.seed(seed)
+
+    def load_base_dataset(self) -> pd.DataFrame:
+        """Read the base IBM HR CSV file."""
+        if not self.source_csv.exists():
+            raise FileNotFoundError(
+                f"Base dataset not found at {self.source_csv}. "
+                "Please place WA_Fn-UseC_-HR-Employee-Attrition.csv in data/."
+            )
+        return pd.read_csv(self.source_csv)
+
+    @staticmethod
+    def _sanitize_slug(text: str) -> str:
+        cleaned = re.sub(r"[^a-zA-Z]", "", text).lower()
+        return cleaned or "user"
