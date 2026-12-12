@@ -172,3 +172,82 @@ SELECT
     MONTHNAME(dt) AS month_name,
     DAY(dt) AS day
 FROM date_spine;
+
+-- 7. Build SCD Type 2 history in Dim_Employee:
+--    - LAG() checks if dept, role, level, salary, or attrition actually changed from the prior row
+--    - LEAD() finds the next change date so we can close the old row 1 second before it
+INSERT INTO hr_dw.Dim_Employee (
+    emp_nk, emp_code, full_name, email, gender, age, education_field,
+    hire_date, department_name, job_role, job_level, monthly_income,
+    overtime, attrition_flag, start_date, end_date, is_current
+)
+WITH ordered_snapshots AS (
+    SELECT
+        s.emp_code,
+        s.first_name,
+        s.last_name,
+        s.email,
+        s.gender,
+        s.age,
+        s.education_field,
+        s.hire_date,
+        s.department_name,
+        s.job_role,
+        s.job_level,
+        s.monthly_income,
+        s.overtime,
+        s.attrition_flag,
+        s.effective_date,
+        s.stg_id,
+        LAG(s.department_name) OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_dept,
+        LAG(s.job_role)        OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_role,
+        LAG(s.job_level)       OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_level,
+        LAG(s.monthly_income)  OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_income,
+        LAG(s.attrition_flag)  OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_attrition
+    FROM hr_staging.stg_hr_events s
+),
+scd2_changes AS (
+    SELECT *
+    FROM ordered_snapshots
+    WHERE prev_dept IS NULL
+       OR department_name <> prev_dept
+       OR job_role <> prev_role
+       OR job_level <> prev_level
+       OR monthly_income <> prev_income
+       OR attrition_flag <> prev_attrition
+),
+scd2_ranges AS (
+    SELECT
+        c.*,
+        LEAD(c.effective_date) OVER (
+            PARTITION BY c.emp_code
+            ORDER BY c.effective_date ASC, c.stg_id ASC
+        ) AS next_effective_date
+    FROM scd2_changes c
+)
+SELECT
+    e.employee_id AS emp_nk,
+    r.emp_code,
+    CONCAT(r.first_name, ' ', r.last_name) AS full_name,
+    r.email,
+    r.gender,
+    r.age,
+    r.education_field,
+    r.hire_date,
+    r.department_name,
+    r.job_role,
+    r.job_level,
+    r.monthly_income,
+    r.overtime,
+    r.attrition_flag,
+    CAST(r.effective_date AS DATETIME) AS start_date,
+    CASE
+        WHEN r.next_effective_date IS NULL THEN CAST('9999-12-31 23:59:59' AS DATETIME)
+        WHEN r.next_effective_date <= r.effective_date THEN CAST(CONCAT(r.effective_date, ' 23:59:59') AS DATETIME)
+        ELSE DATE_SUB(CAST(r.next_effective_date AS DATETIME), INTERVAL 1 SECOND)
+    END AS end_date,
+    CASE WHEN r.next_effective_date IS NULL THEN 1 ELSE 0 END AS is_current
+FROM scd2_ranges r
+JOIN hr_oltp.employees e
+    ON e.emp_code = r.emp_code
+ORDER BY e.employee_id, r.effective_date, r.stg_id;
