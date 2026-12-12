@@ -217,3 +217,102 @@ class EmployeeManager(DatabaseConnection):
             return self.fetch_all(query, (int(limit),))
         except Exception as exc:
             raise RuntimeError(f"Failed to fetch employees with SCD2 history: {exc}") from exc
+
+
+class ProjectManager(DatabaseConnection):
+    """Handles OLTP projects and employee-project assignments."""
+
+    def get_projects(self, department_id: int | None = None) -> list[dict[str, Any]]:
+        """Return all projects, optionally filtered by department."""
+        try:
+            if department_id is not None:
+                query = """
+                    SELECT p.*, d.department_name
+                    FROM hr_oltp.projects p
+                    JOIN hr_oltp.departments d ON p.department_id = d.department_id
+                    WHERE p.department_id = %s
+                    ORDER BY p.project_id DESC
+                """
+                return self.fetch_all(query, (int(department_id),))
+            query = """
+                SELECT p.*, d.department_name
+                FROM hr_oltp.projects p
+                JOIN hr_oltp.departments d ON p.department_id = d.department_id
+                ORDER BY p.project_id DESC
+            """
+            return self.fetch_all(query)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load projects: {exc}") from exc
+
+    def generate_next_project_code(self) -> str:
+        """Generate the next sequential project code."""
+        try:
+            row = self.fetch_one("SELECT COALESCE(MAX(project_id), 0) + 1 AS next_id FROM hr_oltp.projects")
+            next_id = int(row["next_id"]) if row else 1
+            return f"PRJ-ENT-{next_id:03d}"
+        except Exception as exc:
+            raise RuntimeError(f"Failed to generate project code: {exc}") from exc
+
+    def create_project(self, project: Project) -> int:
+        """Create a project in OLTP and sync Dim_Project in DW."""
+        project.validate()
+        try:
+            query = """
+                INSERT INTO hr_oltp.projects (
+                    project_code, project_name, department_id, start_date, end_date, status
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+            """
+            project_id = self.insert_and_get_id(
+                query,
+                (
+                    project.project_code.strip(),
+                    project.project_name.strip(),
+                    int(project.department_id),
+                    project.start_date,
+                    project.end_date,
+                    project.status,
+                ),
+            )
+            self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
+            project.project_id = project_id
+            return project_id
+        except Exception as exc:
+            raise RuntimeError(f"Failed to create project: {exc}") from exc
+
+    def assign_employee(
+        self,
+        employee_id: int,
+        project_id: int,
+        role_on_project: str,
+        allocation_pct: int,
+        assigned_date: date,
+    ) -> None:
+        """Assign or update an employee's project allocation in OLTP."""
+        if not re.match(r"^[A-Za-z][A-Za-z\s\-/&]{1,59}$", role_on_project.strip()):
+            raise ValueError(
+                "Role on Project must be 2-60 characters and contain letters only (no numbers)."
+            )
+        if not (10 <= int(allocation_pct) <= 100):
+            raise ValueError("Allocation percentage must be between 10 and 100.")
+        try:
+            query = """
+                INSERT INTO hr_oltp.assignments (
+                    employee_id, project_id, role_on_project, allocation_pct, assigned_date
+                ) VALUES (%s, %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    role_on_project = VALUES(role_on_project),
+                    allocation_pct = VALUES(allocation_pct),
+                    assigned_date = VALUES(assigned_date)
+            """
+            self.execute_query(
+                query,
+                (
+                    int(employee_id),
+                    int(project_id),
+                    role_on_project.strip(),
+                    int(allocation_pct),
+                    assigned_date,
+                ),
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Failed to assign employee to project: {exc}") from exc
