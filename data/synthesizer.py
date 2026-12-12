@@ -279,3 +279,30 @@ class DataSynthesizer:
 
         print("Step 2/5: Creating staging, OLTP, and OLAP tables...")
         db.execute_sql_file(PROJECT_ROOT / "sql" / "01_ddl_schemas.sql")
+
+        print("Step 3/5: Bulk loading rows into hr_staging.stg_hr_events...")
+        insert_sql = """
+            INSERT INTO hr_staging.stg_hr_events (
+                emp_code, first_name, last_name, email, gender, age,
+                education_field, hire_date, department_name, job_role,
+                job_level, monthly_income, overtime, attrition_flag,
+                project_code, project_name, project_status, allocation_pct,
+                review_date, performance_score, job_satisfaction,
+                work_life_balance, effective_date, event_type
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s, %s,
+                %s, %s, %s,
+                %s, %s, %s
+            )
+        """
+        # Convert pandas NaN/NaT to Python None cleanly for mysql-connector
+        records = [
+            tuple(None if pd.isna(val) else val for val in row)
+            for row in df.itertuples(index=False, name=None)
+        ]
+        t_load = time.perf_counter()
+        db.execute_many(insert_sql, records, batch_size=5000)
+        print(f"      Bulk loaded {len(records):,} rows in {time.perf_counter() - t_load:.2f}s.")
