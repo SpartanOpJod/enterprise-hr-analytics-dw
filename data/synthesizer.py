@@ -202,3 +202,63 @@ class DataSynthesizer:
                     new_proj_code, new_proj_name, new_proj_status, alloc_pct,
                     None, None, None, None, chg_date, chg_kind,
                 ))
+
+        # Keep review days strictly before 2023-07-15 or after 2024-07-15 so each review
+        # cleanly falls into either the pre-change or post-change SCD Type 2 window.
+            for yr in review_years:
+                if yr == 2023:
+                    # Keep 2023 review strictly before 2023-07-15 change date
+                    rev_day = int(self.rng.integers(15, 165))
+                elif yr == 2024:
+                    # Keep 2024 review strictly after 2024-07-15 change date
+                    rev_day = int(self.rng.integers(210, 350))
+                else:
+                    rev_day = int(self.rng.integers(20, 340))
+                rev_date = date(yr, 1, 1) + timedelta(days=rev_day)
+
+                # Choose state active on rev_date
+                if has_change and chg_date is not None and rev_date >= chg_date:
+                    eff_dt = chg_date
+                    cur_dept, cur_role, cur_level, cur_income = (
+                        new_dept, new_role, new_level, new_income
+                    )
+                    p_code, p_name, p_status = new_proj_code, new_proj_name, new_proj_status
+                else:
+                    eff_dt = hire_dt
+                    cur_dept, cur_role, cur_level, cur_income = (
+                        init_dept, init_role, init_level, init_income
+                    )
+                    p_code, p_name, p_status = proj_code, proj_name, proj_status
+
+                # Add a slight YoY upward drift and realistic dip on high-allocation delayed projects
+                yr_bump = (yr - 2022) * 0.06
+                bottleneck_adj = -0.25 if (p_status == "Delayed" and alloc_pct >= 75) else 0.0
+                perf_score = round(
+                    float(np.clip(base_perf + yr_bump + bottleneck_adj + self.rng.normal(0.1, 0.35), 1.5, 5.0)),
+                    2,
+                )
+                sat = int(np.clip(base_sat + int(self.rng.choice([-1, 0, 0, 1])), 1, 4))
+                wlb = int(
+                    np.clip(
+                        base_wlb - (1 if overtime == "Yes" else 0) + int(self.rng.choice([0, 0, 1])),
+                        1,
+                        4,
+                    )
+                )
+
+                rows.append((
+                    emp_code, f_name, l_name, email, gender, age, edu_field, hire_dt,
+                    cur_dept, cur_role, cur_level, cur_income, overtime, attrition_flag,
+                    p_code, p_name, p_status, alloc_pct,
+                    rev_date, perf_score, sat, wlb, eff_dt, "ANNUAL_REVIEW",
+                ))
+
+        columns = [
+            "emp_code", "first_name", "last_name", "email", "gender", "age",
+            "education_field", "hire_date", "department_name", "job_role",
+            "job_level", "monthly_income", "overtime", "attrition_flag",
+            "project_code", "project_name", "project_status", "allocation_pct",
+            "review_date", "performance_score", "job_satisfaction",
+            "work_life_balance", "effective_date", "event_type",
+        ]
+        return pd.DataFrame(rows, columns=columns)
