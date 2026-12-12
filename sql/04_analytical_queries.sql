@@ -127,3 +127,4 @@ FROM Fact_PerformanceReviews f
 JOIN Dim_Project dp ON f.project_sk = dp.project_sk
 GROUP BY dp.project_sk, dp.project_code, dp.project_name, dp.status
 ORDER BY avg_allocation_pct DESC, avg_performance_score ASC;
+-- End of reference OLAP queries.
