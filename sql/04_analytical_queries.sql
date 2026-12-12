@@ -81,3 +81,49 @@ SELECT
 FROM ranked_employees
 WHERE dept_rank <= 5 AND row_cap <= 10
 ORDER BY department_name, dept_rank, emp_code;
+
+-- 3. Employee Attrition Risk Breakdown (Latest SCD2 Profile + Latest Review)
+WITH latest_emp_review AS (
+    SELECT
+        de_curr.emp_nk,
+        de_curr.department_name,
+        de_curr.overtime,
+        de_curr.attrition_flag,
+        de_curr.monthly_income,
+        f.job_satisfaction,
+        f.work_life_balance,
+        ROW_NUMBER() OVER (PARTITION BY de_curr.emp_nk ORDER BY f.date_sk DESC) AS rn
+    FROM Dim_Employee de_curr
+    LEFT JOIN Dim_Employee de_hist
+        ON de_hist.emp_nk = de_curr.emp_nk
+    LEFT JOIN Fact_PerformanceReviews f
+        ON f.emp_sk = de_hist.emp_sk
+    WHERE de_curr.is_current = 1
+)
+SELECT
+    department_name,
+    overtime,
+    COUNT(*) AS headcount,
+    SUM(attrition_flag) AS attrition_count,
+    ROUND(100.0 * SUM(attrition_flag) / COUNT(*), 2) AS attrition_rate_pct,
+    ROUND(AVG(monthly_income), 2) AS avg_monthly_income,
+    ROUND(AVG(job_satisfaction), 2) AS avg_job_satisfaction
+FROM latest_emp_review
+WHERE rn = 1 OR rn IS NULL
+GROUP BY department_name, overtime
+ORDER BY attrition_rate_pct DESC;
+
+-- 4. Project Bottleneck Analysis (High Allocation + Low Satisfaction / Delayed)
+SELECT
+    dp.project_code,
+    dp.project_name,
+    dp.status,
+    COUNT(DISTINCT f.emp_sk) AS assigned_staff,
+    COUNT(f.review_sk) AS review_count,
+    ROUND(AVG(f.allocation_pct), 1) AS avg_allocation_pct,
+    ROUND(AVG(f.performance_score), 2) AS avg_performance_score,
+    ROUND(AVG(f.work_life_balance), 2) AS avg_work_life_balance
+FROM Fact_PerformanceReviews f
+JOIN Dim_Project dp ON f.project_sk = dp.project_sk
+GROUP BY dp.project_sk, dp.project_code, dp.project_name, dp.status
+ORDER BY avg_allocation_pct DESC, avg_performance_score ASC;
