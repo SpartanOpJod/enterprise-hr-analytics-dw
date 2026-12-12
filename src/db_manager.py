@@ -254,3 +254,46 @@ class DatabaseConnection:
                 if conn.in_transaction:
                     conn.rollback()
                 raise RuntimeError(f"Bulk insert error: {exc}") from exc
+
+    def fetch_all(
+        self, query: str, params: tuple[Any, ...] | list[Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Execute a SELECT query with automatic retries on transient disconnects."""
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with self._connection_ctx(
+                    use_database=False, verify_alive=(attempt > 0)
+                ) as conn:
+                    with conn.cursor(dictionary=True) as cursor:
+                        cursor.execute(query, params or ())
+                        return cursor.fetchall()
+            except (MySQLError, ConnectionError) as exc:
+                last_exc = exc
+                errno = getattr(exc, "errno", None)
+                is_transient = isinstance(exc, ConnectionError) or errno in _TRANSIENT_ERRNOS
+                if attempt < 2 and is_transient:
+                    self.close_connection()
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Database read error: {exc}") from exc
+        raise RuntimeError(f"Database read error: {last_exc}")
+
+    def fetch_one(
+        self, query: str, params: tuple[Any, ...] | list[Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Execute a SELECT query and return a single row dictionary."""
+        rows = self.fetch_all(query, params)
+        return rows[0] if rows else None
+
+    def fetch_dataframe(
+        self, query: str, params: tuple[Any, ...] | list[Any] | None = None
+    ) -> pd.DataFrame:
+        """Execute a SELECT query and return results as a pandas DataFrame."""
+        rows = self.fetch_all(query, params)
+        df = pd.DataFrame(rows)
+        # Convert MySQL DECIMAL columns to float so Altair treats them as numeric
+        for col in df.columns:
+            if df[col].dtype == object and df[col].apply(lambda v: isinstance(v, Decimal)).any():
+                df[col] = df[col].astype(float)
+        return df
