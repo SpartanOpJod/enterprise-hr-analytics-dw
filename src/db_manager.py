@@ -297,3 +297,68 @@ class DatabaseConnection:
             if df[col].dtype == object and df[col].apply(lambda v: isinstance(v, Decimal)).any():
                 df[col] = df[col].astype(float)
         return df
+
+    def call_procedure(
+        self, proc_name: str, args: tuple[Any, ...] | list[Any] = ()
+    ) -> list[Any]:
+        """Call a MySQL stored procedure safely and return modified args."""
+        with self._connection_ctx(use_database=False) as conn:
+            try:
+                with conn.cursor() as cursor:
+                    result_args = cursor.callproc(proc_name, list(args))
+                    for _ in cursor.stored_results():
+                        pass
+                    if conn.in_transaction:
+                        conn.commit()
+                    return list(result_args)
+            except MySQLError as exc:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise RuntimeError(f"Stored procedure '{proc_name}' failed: {exc}") from exc
+
+    def execute_sql_file(self, filepath: str | Path) -> None:
+        """Execute a .sql file supporting DELIMITER directives (e.g. stored procedures)."""
+        sql_text = Path(filepath).read_text(encoding="utf-8")
+        statements = self._split_sql_statements(sql_text)
+        with self._connection_ctx(use_database=False) as conn:
+            try:
+                with conn.cursor() as cursor:
+                    for stmt in statements:
+                        cursor.execute(stmt)
+                if conn.in_transaction:
+                    conn.commit()
+            except MySQLError as exc:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise RuntimeError(f"Error executing SQL file '{filepath}': {exc}") from exc
+
+    @staticmethod
+    def _split_sql_statements(sql_text: str) -> list[str]:
+        """Split a SQL script into executable statements respecting DELIMITER changes."""
+        delimiter = ";"
+        statements: list[str] = []
+        buffer: list[str] = []
+
+        for raw_line in sql_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("--"):
+                continue
+
+            delim_match = re.match(r"^DELIMITER\s+(\S+)$", stripped, flags=re.IGNORECASE)
+            if delim_match:
+                delimiter = delim_match.group(1)
+                continue
+
+            buffer.append(raw_line)
+            joined = "\n".join(buffer).strip()
+            if joined.endswith(delimiter):
+                stmt = joined[: -len(delimiter)].strip()
+                if stmt:
+                    statements.append(stmt)
+                buffer.clear()
+
+        leftover = "\n".join(buffer).strip()
+        if leftover:
+            statements.append(leftover)
+
+        return statements
