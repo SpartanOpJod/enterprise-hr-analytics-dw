@@ -180,17 +180,22 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
 
     cfg = DatabaseConnection._load_config()
     with st.sidebar.expander("MySQL Connection Settings", expanded=not is_ready):
-        host = st.text_input("Host", value=str(cfg.get("host", "localhost")))
-        port = st.number_input("Port", value=int(cfg.get("port", 3306)), step=1)
-        user = st.text_input("User", value=str(cfg.get("user", "root")))
-        password = st.text_input("Password", type="password", value="")
+        host = st.text_input("Host", value=str(cfg.get("host", "localhost")), max_chars=120)
+        port = st.number_input(
+            "Port", min_value=1, max_value=65535, value=int(cfg.get("port", 3306)), step=1
+        )
+        user = st.text_input("User", value=str(cfg.get("user", "root")), max_chars=64)
+        password = st.text_input("Password", type="password", value="", max_chars=128)
         if st.button("Reconnect MySQL"):
-            st.session_state.pop("_dw_ready", None)
-            st.cache_data.clear()
-            DatabaseConnection.configure(
-                host=host, port=int(port), user=user, password=password
-            )
-            st.rerun()
+            if not host.strip() or not user.strip():
+                st.sidebar.error("Host and User are required.")
+            else:
+                st.session_state.pop("_dw_ready", None)
+                st.cache_data.clear()
+                DatabaseConnection.configure(
+                    host=host.strip(), port=int(port), user=user.strip(), password=password
+                )
+                st.rerun()
 
     return is_ready
 
@@ -379,17 +384,28 @@ def render_hr_operations(
     dept_names = list(dept_name_to_id.keys())
     roles = _cached_job_roles(emp_mgr)
 
-    tab_scd2, tab_onboard, tab_project, tab_review = st.tabs(
-        [
-            "Update Employee (SCD Type 2)",
-            "Onboard Employee",
-            "Projects & Assignments",
-            "Submit Performance Review",
-        ]
+    tab_options = [
+        "Update Employee (SCD Type 2)",
+        "Onboard Employee",
+        "Projects & Assignments",
+        "Submit Performance Review",
+    ]
+    # Use stateful horizontal radio instead of st.tabs so st.rerun() preserves the active tab
+    # and Streamlit only queries data for the currently selected workflow.
+    active_tab = _as_str(
+        st.radio(
+            "Workflow",
+            tab_options,
+            horizontal=True,
+            key="hr_ops_tab",
+            label_visibility="collapsed",
+        ),
+        tab_options[0],
     )
+    st.divider()
 
     # Tab 1: Update employee attributes -> runs sp_update_employee_scd2 and shows Dim_Employee timeline
-    with tab_scd2:
+    if active_tab == tab_options[0]:
         st.subheader("Update Department / Role / Salary (Triggers SCD Type 2)")
         st.caption(
             "Updating Department, Job Role, Job Level, Salary, or Attrition expires the current "
@@ -401,6 +417,7 @@ def render_hr_operations(
             search_q = st.text_input(
                 "Search Employee by Code, Name, or Email",
                 placeholder="e.g. EMP00001 or John",
+                max_chars=80,
             )
         with col_s2:
             show_hist_only = st.checkbox("Show sample employees with SCD2 history", value=True)
@@ -463,6 +480,7 @@ def render_hr_operations(
                     new_income = c4.number_input(
                         "Monthly Income ($)",
                         min_value=500.0,
+                        max_value=1_000_000.0,
                         step=250.0,
                         value=float(emp_row["monthly_income"]),
                     )
@@ -523,21 +541,43 @@ def render_hr_operations(
                     st.dataframe(scd_df, use_container_width=True, hide_index=True)
 
     # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
-    with tab_onboard:
+    elif active_tab == tab_options[1]:
         st.subheader("Onboard New Employee")
         if flash_msg := st.session_state.pop("onboard_flash_msg", None):
             st.success(flash_msg)
         default_code = _cached_next_emp_code(emp_mgr)
-        with st.form("onboard_form", clear_on_submit=True):
+        onboard_ver = st.session_state.get("onboard_form_ver", 0)
+        with st.form(f"onboard_form_{onboard_ver}", clear_on_submit=False):
             c1, c2, c3 = st.columns(3)
-            emp_code = c1.text_input("Employee Code", value=default_code)
-            first_name = c2.text_input("First Name")
-            last_name = c3.text_input("Last Name")
+            emp_code = c1.text_input(
+                "Employee Code",
+                value=default_code,
+                max_chars=20,
+                placeholder="EMP26001",
+                help="Format: EMP followed by digits (e.g., EMP26001).",
+            )
+            first_name = c2.text_input(
+                "First Name",
+                max_chars=50,
+                placeholder="Letters only (e.g., John)",
+                help="Letters only (no numbers or special symbols).",
+            )
+            last_name = c3.text_input(
+                "Last Name",
+                max_chars=50,
+                placeholder="Letters only (e.g., Doe)",
+                help="Letters only (no numbers or special symbols).",
+            )
 
             c4, c5, c6 = st.columns(3)
-            email = c4.text_input("Email")
+            email = c4.text_input(
+                "Email",
+                max_chars=120,
+                placeholder="name@company.com",
+                help="Valid email address (e.g., john.doe@company.com).",
+            )
             gender = _as_str(c5.selectbox("Gender", ["Male", "Female", "Other"]), "Male")
-            age = c6.number_input("Age", min_value=18, max_value=80, value=28)
+            age = c6.number_input("Age", min_value=18, max_value=80, value=28, step=1)
 
             c7, c8, c9 = st.columns(3)
             edu_field = _as_str(
@@ -547,19 +587,27 @@ def render_hr_operations(
                 ),
                 "Other",
             )
-            hire_dt = _as_date(c8.date_input("Hire Date", value=date.today()))
+            hire_dt = _as_date(
+                c8.date_input("Hire Date", value=date.today(), min_value=date(1970, 1, 1))
+            )
             dept_choice = _as_str(c9.selectbox("Department", dept_names))
 
             c10, c11, c12, c13 = st.columns(4)
             role_choice = _as_str(c10.selectbox("Job Role", roles))
-            level_val = c11.number_input("Job Level", min_value=1, max_value=5, value=2)
-            income_val = c12.number_input("Monthly Income ($)", min_value=500.0, value=5500.0, step=250.0)
+            level_val = c11.number_input("Job Level", min_value=1, max_value=5, value=2, step=1)
+            income_val = c12.number_input(
+                "Monthly Income ($)",
+                min_value=500.0,
+                max_value=1_000_000.0,
+                value=5500.0,
+                step=250.0,
+            )
             ot_val = _as_str(c13.selectbox("Overtime", ["No", "Yes"]), "No")
 
             if st.form_submit_button("Onboard Employee"):
                 try:
                     emp = Employee(
-                        emp_code=emp_code,
+                        emp_code=emp_code.strip().upper(),
                         first_name=first_name,
                         last_name=last_name,
                         email=email,
@@ -575,6 +623,7 @@ def render_hr_operations(
                     )
                     new_id = emp_mgr.onboard_employee(emp)
                     st.cache_data.clear()
+                    st.session_state["onboard_form_ver"] = onboard_ver + 1
                     st.session_state["onboard_flash_msg"] = (
                         f"Onboarded {emp.full_name} ({emp.emp_code}, ID={new_id}) to OLTP & Dim_Employee!"
                     )
@@ -583,7 +632,7 @@ def render_hr_operations(
                     st.error(str(exc))
 
     # Tab 3: Create projects (synced to Dim_Project) and manage OLTP allocations
-    with tab_project:
+    elif active_tab == tab_options[2]:
         col_p1, col_p2 = st.columns(2)
 
         with col_p1:
@@ -591,20 +640,38 @@ def render_hr_operations(
             if flash_msg := st.session_state.pop("project_flash_msg", None):
                 st.success(flash_msg)
             next_pcode = _cached_next_project_code(proj_mgr)
-            with st.form("create_project_form", clear_on_submit=True):
-                p_code = st.text_input("Project Code", value=next_pcode)
-                p_name = st.text_input("Project Name")
+            proj_ver = st.session_state.get("project_form_ver", 0)
+            with st.form(f"create_project_form_{proj_ver}", clear_on_submit=False):
+                p_code = st.text_input(
+                    "Project Code",
+                    value=next_pcode,
+                    max_chars=20,
+                    placeholder="PRJ-ENT-019",
+                    help="Uppercase code starting with PRJ- (e.g., PRJ-ENT-019).",
+                )
+                p_name = st.text_input(
+                    "Project Name",
+                    max_chars=100,
+                    placeholder="e.g., Cloud HR Migration",
+                    help="3-100 characters containing letters (not numbers only).",
+                )
                 p_dept = _as_str(st.selectbox("Owning Department", dept_names, key="proj_dept"))
-                p_start = _as_date(st.date_input("Start Date", value=date.today()))
+                p_start = _as_date(
+                    st.date_input("Start Date", value=date.today(), min_value=date(2000, 1, 1))
+                )
                 p_end = _as_date(
-                    st.date_input("Target End Date", value=date(date.today().year + 1, 6, 30))
+                    st.date_input(
+                        "Target End Date",
+                        value=date(date.today().year + 1, 6, 30),
+                        min_value=date(2000, 1, 1),
+                    )
                 )
                 p_status = _as_str(st.selectbox("Status", list(VALID_PROJECT_STATUSES)), "Active")
 
                 if st.form_submit_button("Create Project"):
                     try:
                         proj = Project(
-                            project_code=p_code,
+                            project_code=p_code.strip().upper(),
                             project_name=p_name,
                             department_id=dept_name_to_id[p_dept],
                             start_date=p_start,
@@ -613,6 +680,7 @@ def render_hr_operations(
                         )
                         pid = proj_mgr.create_project(proj)
                         st.cache_data.clear()
+                        st.session_state["project_form_ver"] = proj_ver + 1
                         st.session_state["project_flash_msg"] = (
                             f"Created project {proj.project_name} (ID={pid}) & synced Dim_Project."
                         )
@@ -622,7 +690,12 @@ def render_hr_operations(
 
         with col_p2:
             st.subheader("Assign Employee to Project")
-            assign_search = st.text_input("Filter Employee (Code/Name)", key="assign_emp_search")
+            assign_search = st.text_input(
+                "Filter Employee (Code/Name)",
+                key="assign_emp_search",
+                max_chars=80,
+                placeholder="e.g., EMP00001 or John",
+            )
             emp_matches = _cached_search_employees(emp_mgr, assign_search.strip(), limit=25)
             projects = _cached_projects(proj_mgr)
 
@@ -637,9 +710,16 @@ def render_hr_operations(
                     }
                     sel_emp = _as_str(st.selectbox("Employee", list(emp_map.keys())))
                     sel_proj = _as_str(st.selectbox("Project", list(proj_map.keys())))
-                    role_on_proj = st.text_input("Role on Project", value="Lead Contributor")
+                    role_on_proj = st.text_input(
+                        "Role on Project",
+                        value="Lead Contributor",
+                        max_chars=60,
+                        help="Letters only (2-60 characters, no numbers).",
+                    )
                     alloc = st.slider("Allocation %", min_value=10, max_value=100, value=50, step=5)
-                    assign_dt = _as_date(st.date_input("Assigned Date", value=date.today()))
+                    assign_dt = _as_date(
+                        st.date_input("Assigned Date", value=date.today(), min_value=date(2000, 1, 1))
+                    )
 
                     if st.form_submit_button("Assign to Project"):
                         try:
@@ -656,9 +736,14 @@ def render_hr_operations(
                             st.error(str(exc))
 
     # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
-    with tab_review:
+    elif active_tab == tab_options[3]:
         st.subheader("Submit Performance Review (OLTP -> Fact_PerformanceReviews)")
-        rev_search = st.text_input("Find Employee (Code/Name)", key="rev_emp_search")
+        rev_search = st.text_input(
+            "Find Employee (Code/Name)",
+            key="rev_emp_search",
+            max_chars=80,
+            placeholder="e.g., EMP00001 or John",
+        )
         rev_matches = _cached_search_employees(emp_mgr, rev_search.strip(), limit=25)
         projects = _cached_projects(proj_mgr)
 
@@ -675,14 +760,21 @@ def render_hr_operations(
                 c1, c2, c3 = st.columns(3)
                 sel_emp = _as_str(c1.selectbox("Employee", list(emp_map.keys())))
                 sel_proj = _as_str(c2.selectbox("Project", list(proj_map.keys())))
-                rev_dt = _as_date(c3.date_input("Review Date", value=date.today()))
+                rev_dt = _as_date(
+                    c3.date_input("Review Date", value=date.today(), min_value=date(2000, 1, 1))
+                )
 
                 c4, c5, c6 = st.columns(3)
                 perf_score = c4.slider("Performance Score", 1.0, 5.0, 4.0, 0.1)
                 job_sat = c5.slider("Job Satisfaction (1-4)", 1, 4, 3)
                 wlb = c6.slider("Work-Life Balance (1-4)", 1, 4, 3)
 
-                notes = st.text_input("Reviewer Notes", value="Quarterly performance evaluation")
+                notes = st.text_input(
+                    "Reviewer Notes",
+                    value="Quarterly performance evaluation",
+                    max_chars=255,
+                    help="3-255 characters of descriptive review text.",
+                )
 
                 if st.form_submit_button("Submit Review"):
                     try:

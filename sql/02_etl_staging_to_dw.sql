@@ -2,6 +2,8 @@
 -- Moves data from hr_staging -> hr_oltp -> hr_dw using CTEs and Window Functions.
 -- Note on MySQL 8 syntax: INSERT INTO ... WITH cte AS (...) SELECT ... (CTE comes after INSERT).
 
+SET SESSION tmp_table_size = 134217728;
+SET SESSION max_heap_table_size = 134217728;
 SET FOREIGN_KEY_CHECKS = 0;
 
 TRUNCATE TABLE hr_dw.Fact_PerformanceReviews;
@@ -65,7 +67,7 @@ JOIN hr_oltp.departments d
     ON d.department_name = pb.department_name
 ORDER BY pb.project_code;
 
--- 3. Load OLTP employees: ROW_NUMBER picks only the newest snapshot per emp_code
+-- 3. Load OLTP employees: ROW_NUMBER picks only the newest stg_id per emp_code (uses covering index)
 INSERT INTO hr_oltp.employees (
     emp_code, first_name, last_name, email, gender, age,
     education_field, hire_date, department_id, job_role,
@@ -73,7 +75,7 @@ INSERT INTO hr_oltp.employees (
 )
 WITH ranked_latest_emp AS (
     SELECT
-        s.*,
+        s.stg_id,
         ROW_NUMBER() OVER (
             PARTITION BY s.emp_code
             ORDER BY s.effective_date DESC, s.stg_id DESC
@@ -81,25 +83,27 @@ WITH ranked_latest_emp AS (
     FROM hr_staging.stg_hr_events s
 )
 SELECT
-    r.emp_code,
-    r.first_name,
-    r.last_name,
-    r.email,
-    r.gender,
-    r.age,
-    r.education_field,
-    r.hire_date,
+    s.emp_code,
+    s.first_name,
+    s.last_name,
+    s.email,
+    s.gender,
+    s.age,
+    s.education_field,
+    s.hire_date,
     d.department_id,
-    r.job_role,
-    r.job_level,
-    r.monthly_income,
-    r.overtime,
-    r.attrition_flag
+    s.job_role,
+    s.job_level,
+    s.monthly_income,
+    s.overtime,
+    s.attrition_flag
 FROM ranked_latest_emp r
+JOIN hr_staging.stg_hr_events s
+    ON s.stg_id = r.stg_id
 JOIN hr_oltp.departments d
-    ON d.department_name = r.department_name
+    ON d.department_name = s.department_name
 WHERE r.rn = 1
-ORDER BY r.emp_code;
+ORDER BY s.emp_code;
 
 -- 4. Load OLTP employee-to-project assignments
 INSERT INTO hr_oltp.assignments (
@@ -183,22 +187,14 @@ INSERT INTO hr_dw.Dim_Employee (
 )
 WITH ordered_snapshots AS (
     SELECT
+        s.stg_id,
         s.emp_code,
-        s.first_name,
-        s.last_name,
-        s.email,
-        s.gender,
-        s.age,
-        s.education_field,
-        s.hire_date,
         s.department_name,
         s.job_role,
         s.job_level,
         s.monthly_income,
-        s.overtime,
         s.attrition_flag,
         s.effective_date,
-        s.stg_id,
         LAG(s.department_name) OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_dept,
         LAG(s.job_role)        OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_role,
         LAG(s.job_level)       OVER (PARTITION BY s.emp_code ORDER BY s.effective_date ASC, s.stg_id ASC) AS prev_level,
@@ -207,7 +203,9 @@ WITH ordered_snapshots AS (
     FROM hr_staging.stg_hr_events s
 ),
 scd2_changes AS (
-    SELECT *
+    SELECT
+        stg_id, emp_code, department_name, job_role, job_level,
+        monthly_income, attrition_flag, effective_date
     FROM ordered_snapshots
     WHERE prev_dept IS NULL
        OR department_name <> prev_dept
@@ -228,17 +226,17 @@ scd2_ranges AS (
 SELECT
     e.employee_id AS emp_nk,
     r.emp_code,
-    CONCAT(r.first_name, ' ', r.last_name) AS full_name,
-    r.email,
-    r.gender,
-    r.age,
-    r.education_field,
-    r.hire_date,
+    CONCAT(s.first_name, ' ', s.last_name) AS full_name,
+    s.email,
+    s.gender,
+    s.age,
+    s.education_field,
+    s.hire_date,
     r.department_name,
     r.job_role,
     r.job_level,
     r.monthly_income,
-    r.overtime,
+    s.overtime,
     r.attrition_flag,
     CAST(r.effective_date AS DATETIME) AS start_date,
     CASE
@@ -248,6 +246,8 @@ SELECT
     END AS end_date,
     CASE WHEN r.next_effective_date IS NULL THEN 1 ELSE 0 END AS is_current
 FROM scd2_ranges r
+JOIN hr_staging.stg_hr_events s
+    ON s.stg_id = r.stg_id
 JOIN hr_oltp.employees e
     ON e.emp_code = r.emp_code
 ORDER BY e.employee_id, r.effective_date, r.stg_id;
