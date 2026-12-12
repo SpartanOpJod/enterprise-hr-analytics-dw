@@ -101,3 +101,20 @@ class DataSynthesizer:
     def _sanitize_slug(text: str) -> str:
         cleaned = re.sub(r"[^a-zA-Z]", "", text).lower()
         return cleaned or "user"
+
+    def synthesize_events(self) -> pd.DataFrame:
+        """Scale base IBM rows into 100k+ staging events with SCD2 history."""
+        base_df = self.load_base_dataset()
+        n = self.num_employees
+
+        sampled_idx = self.rng.integers(0, len(base_df), size=n)
+        sampled = base_df.iloc[sampled_idx].reset_index(drop=True)
+
+        # Build clean unique names and emails
+        first_pool = [self.fake.first_name() for _ in range(3000)]
+        last_pool = [self.fake.last_name() for _ in range(3000)]
+        first_names = self.rng.choice(first_pool, size=n)
+        last_names = self.rng.choice(last_pool, size=n)
+
+        hire_start = date(2020, 1, 5)
+        hire_offsets = self.rng.integers(0, 700, size=n)
