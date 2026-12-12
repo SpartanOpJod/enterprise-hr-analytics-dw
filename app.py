@@ -521,3 +521,63 @@ def render_hr_operations(
                     st.dataframe(styled_scd, use_container_width=True, hide_index=True)
                 else:
                     st.dataframe(scd_df, use_container_width=True, hide_index=True)
+
+    # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
+    with tab_onboard:
+        st.subheader("Onboard New Employee")
+        if flash_msg := st.session_state.pop("onboard_flash_msg", None):
+            st.success(flash_msg)
+        default_code = _cached_next_emp_code(emp_mgr)
+        with st.form("onboard_form", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            emp_code = c1.text_input("Employee Code", value=default_code)
+            first_name = c2.text_input("First Name")
+            last_name = c3.text_input("Last Name")
+
+            c4, c5, c6 = st.columns(3)
+            email = c4.text_input("Email")
+            gender = _as_str(c5.selectbox("Gender", ["Male", "Female", "Other"]), "Male")
+            age = c6.number_input("Age", min_value=18, max_value=80, value=28)
+
+            c7, c8, c9 = st.columns(3)
+            edu_field = _as_str(
+                c7.selectbox(
+                    "Education Field",
+                    ["Life Sciences", "Medical", "Marketing", "Technical Degree", "Human Resources", "Other"],
+                ),
+                "Other",
+            )
+            hire_dt = _as_date(c8.date_input("Hire Date", value=date.today()))
+            dept_choice = _as_str(c9.selectbox("Department", dept_names))
+
+            c10, c11, c12, c13 = st.columns(4)
+            role_choice = _as_str(c10.selectbox("Job Role", roles))
+            level_val = c11.number_input("Job Level", min_value=1, max_value=5, value=2)
+            income_val = c12.number_input("Monthly Income ($)", min_value=500.0, value=5500.0, step=250.0)
+            ot_val = _as_str(c13.selectbox("Overtime", ["No", "Yes"]), "No")
+
+            if st.form_submit_button("Onboard Employee"):
+                try:
+                    emp = Employee(
+                        emp_code=emp_code,
+                        first_name=first_name,
+                        last_name=last_name,
+                        email=email,
+                        gender=gender,
+                        age=int(age),
+                        education_field=edu_field,
+                        hire_date=hire_dt,
+                        department_id=dept_name_to_id[dept_choice],
+                        job_role=role_choice,
+                        job_level=int(level_val),
+                        monthly_income=float(income_val),
+                        overtime=ot_val,
+                    )
+                    new_id = emp_mgr.onboard_employee(emp)
+                    st.cache_data.clear()
+                    st.session_state["onboard_flash_msg"] = (
+                        f"Onboarded {emp.full_name} ({emp.emp_code}, ID={new_id}) to OLTP & Dim_Employee!"
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
