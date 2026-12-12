@@ -40,3 +40,59 @@ CREATE TABLE stg_hr_events (
     INDEX idx_stg_event_type (event_type),
     INDEX idx_stg_proj (project_code)
 ) ENGINE=InnoDB;
+
+-- 2. OLTP schema (3NF normalized): stores only current operational data used by the app forms
+USE hr_oltp;
+
+DROP TABLE IF EXISTS performance_reviews;
+DROP TABLE IF EXISTS assignments;
+DROP TABLE IF EXISTS projects;
+DROP TABLE IF EXISTS employees;
+DROP TABLE IF EXISTS departments;
+
+CREATE TABLE departments (
+    department_id INT AUTO_INCREMENT PRIMARY KEY,
+    department_name VARCHAR(80) NOT NULL UNIQUE,
+    location VARCHAR(80) NOT NULL,
+    budget DECIMAL(14, 2) NOT NULL DEFAULT 500000.00,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE employees (
+    employee_id INT AUTO_INCREMENT PRIMARY KEY,
+    emp_code VARCHAR(20) NOT NULL UNIQUE,
+    first_name VARCHAR(50) NOT NULL,
+    last_name VARCHAR(50) NOT NULL,
+    email VARCHAR(120) NOT NULL UNIQUE,
+    gender VARCHAR(15) NOT NULL,
+    age INT NOT NULL,
+    education_field VARCHAR(50) NOT NULL,
+    hire_date DATE NOT NULL,
+    department_id INT NOT NULL,
+    job_role VARCHAR(80) NOT NULL,
+    job_level INT NOT NULL DEFAULT 1,
+    monthly_income DECIMAL(12, 2) NOT NULL,
+    overtime VARCHAR(5) NOT NULL DEFAULT 'No',
+    attrition_flag TINYINT(1) NOT NULL DEFAULT 0,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CONSTRAINT fk_emp_dept FOREIGN KEY (department_id)
+        REFERENCES departments(department_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT,
+    INDEX idx_emp_dept (department_id),
+    INDEX idx_emp_attrition (attrition_flag)
+) ENGINE=InnoDB;
+
+CREATE TABLE projects (
+    project_id INT AUTO_INCREMENT PRIMARY KEY,
+    project_code VARCHAR(20) NOT NULL UNIQUE,
+    project_name VARCHAR(120) NOT NULL,
+    department_id INT NOT NULL,
+    start_date DATE NOT NULL,
+    end_date DATE NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'Active',
+    CONSTRAINT fk_proj_dept FOREIGN KEY (department_id)
+        REFERENCES departments(department_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT,
+    INDEX idx_proj_dept (department_id),
+    INDEX idx_proj_status (status)
+) ENGINE=InnoDB;
