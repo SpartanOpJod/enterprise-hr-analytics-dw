@@ -261,3 +261,36 @@ def render_analytics_dashboard(
         st.info("No review trend data available.")
 
     st.divider()
+
+    # 2. Top-Performing Employees by Department (DENSE_RANK)
+    st.subheader("2. Top-Performing Employees by Department (SQL DENSE_RANK)")
+    if not top_df.empty:
+        top_chart = style_dark_chart(
+            alt.Chart(top_df)
+            .mark_bar(cornerRadiusEnd=4)
+            .encode(
+                x=alt.X("avg_score:Q", title="Avg Performance Score", scale=alt.Scale(domain=[0, 5])),
+                y=alt.Y("full_name:N", sort="-x", title="Employee"),
+                color=alt.Color(
+                    "department_name:N",
+                    title="Department",
+                    scale=alt.Scale(range=DEPT_PALETTE),
+                ),
+                tooltip=[
+                    "dept_rank",
+                    "emp_code",
+                    "full_name",
+                    "department_name",
+                    "job_role",
+                    "avg_score",
+                    "review_count",
+                ],
+            )
+            .properties(height=340)
+        )
+        st.altair_chart(top_chart, theme=None, use_container_width=True)
+        st.dataframe(top_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No top-performer records found.")
+
+    st.divider()
