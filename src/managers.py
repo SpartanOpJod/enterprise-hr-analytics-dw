@@ -463,3 +463,106 @@ class AnalyticsManager(DatabaseConnection):
             return self.fetch_dataframe(query, params)
         except Exception as exc:
             raise RuntimeError(f"Failed to load YoY performance trends: {exc}") from exc
+
+    def get_top_performers_by_department(
+        self, department_name: str = "All", top_n: int = 10
+    ) -> pd.DataFrame:
+        """Query top-performing active employees per department using DENSE_RANK()."""
+        # Join reviews -> de_hist -> de_curr via emp_nk so employees keep prior review history
+        # even after changing departments/roles in SCD Type 2.
+        try:
+            dept_filter = "AND de_curr.department_name = %s" if department_name != "All" else ""
+            params: list[Any] = [department_name] if department_name != "All" else []
+            params.append(int(top_n))
+            query = f"""
+                WITH emp_avg_scores AS (
+                    SELECT
+                        de_curr.emp_nk,
+                        de_curr.emp_code,
+                        de_curr.full_name,
+                        de_curr.department_name,
+                        de_curr.job_role,
+                        ROUND(AVG(f.performance_score), 3) AS avg_score,
+                        COUNT(f.review_sk) AS review_count
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Employee de_hist ON f.emp_sk = de_hist.emp_sk
+                    JOIN hr_dw.Dim_Employee de_curr
+                        ON de_curr.emp_nk = de_hist.emp_nk
+                       AND de_curr.is_current = 1
+                       AND de_curr.attrition_flag = 0
+                    WHERE 1 = 1 {dept_filter}
+                    GROUP BY
+                        de_curr.emp_nk, de_curr.emp_code, de_curr.full_name,
+                        de_curr.department_name, de_curr.job_role
+                ),
+                ranked_employees AS (
+                    SELECT
+                        *,
+                        DENSE_RANK() OVER (
+                            PARTITION BY department_name
+                            ORDER BY avg_score DESC, review_count DESC
+                        ) AS dept_rank,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY department_name
+                            ORDER BY avg_score DESC, review_count DESC, emp_nk ASC
+                        ) AS row_cap
+                    FROM emp_avg_scores
+                )
+                SELECT
+                    dept_rank,
+                    department_name,
+                    emp_code,
+                    full_name,
+                    job_role,
+                    avg_score,
+                    review_count
+                FROM ranked_employees
+                WHERE dept_rank <= %s AND row_cap <= %s
+                ORDER BY department_name ASC, dept_rank ASC, emp_code ASC
+            """
+            params.append(int(top_n))
+            return self.fetch_dataframe(query, tuple(params))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load top performers: {exc}") from exc
+
+    def get_attrition_risk_analysis(self, department_name: str = "All") -> pd.DataFrame:
+        """Query attrition rate by department and overtime status using CTEs."""
+        try:
+            dept_filter = "AND de_curr.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                WITH latest_emp_review AS (
+                    SELECT
+                        de_curr.emp_nk,
+                        de_curr.department_name,
+                        de_curr.overtime,
+                        de_curr.attrition_flag,
+                        de_curr.monthly_income,
+                        f.job_satisfaction,
+                        f.work_life_balance,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY de_curr.emp_nk ORDER BY f.date_sk DESC
+                        ) AS rn
+                    FROM hr_dw.Dim_Employee de_curr
+                    LEFT JOIN hr_dw.Dim_Employee de_hist
+                        ON de_hist.emp_nk = de_curr.emp_nk
+                    LEFT JOIN hr_dw.Fact_PerformanceReviews f
+                        ON f.emp_sk = de_hist.emp_sk
+                    WHERE de_curr.is_current = 1 {dept_filter}
+                )
+                SELECT
+                    department_name,
+                    overtime,
+                    COUNT(*) AS headcount,
+                    SUM(attrition_flag) AS attrition_count,
+                    ROUND(100.0 * SUM(attrition_flag) / NULLIF(COUNT(*), 0), 2) AS attrition_rate_pct,
+                    ROUND(AVG(monthly_income), 2) AS avg_monthly_income,
+                    ROUND(AVG(job_satisfaction), 2) AS avg_job_satisfaction
+                FROM latest_emp_review
+                WHERE rn = 1 OR rn IS NULL
+                GROUP BY department_name, overtime
+                ORDER BY attrition_rate_pct DESC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load attrition analysis: {exc}") from exc
