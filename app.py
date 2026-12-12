@@ -193,3 +193,34 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
             st.rerun()
 
     return is_ready
+
+
+def render_analytics_dashboard(
+    emp_mgr: EmployeeManager, analytics_mgr: AnalyticsManager
+) -> None:
+    """Render OLAP Star Schema executive dashboards."""
+    st.header("Executive Analytics Dashboard (OLAP Star Schema)")
+
+    depts = ["All"] + [d["department_name"] for d in _cached_departments(emp_mgr)]
+    col_f1, col_f2 = st.columns([1, 3])
+    with col_f1:
+        selected_dept = _as_str(st.selectbox("Filter by Department", depts), "All")
+    with col_f2:
+        st.write("")
+        top_n = st.slider("Top N Performers per Department", min_value=3, max_value=15, value=5)
+
+    kpis, yoy_df, attr_df, proj_df = _cached_dept_analytics(analytics_mgr, selected_dept)
+    top_df = _cached_top_performers(analytics_mgr, selected_dept, top_n)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Current Employees", f"{kpis['total_employees']:,}")
+    k2.metric("Fact Reviews Analyzed", f"{kpis['total_reviews']:,}")
+    k3.metric("Avg Performance Score", f"{kpis['avg_performance_score']:.2f} / 5.00")
+    k4.metric("Attrition Rate", f"{kpis['attrition_rate']:.2f}%")
+
+    st.caption(
+        f"SCD Type 2 Historical Versions Tracked in Dim_Employee: "
+        f"{kpis['scd_historical_versions']:,} | "
+        f"Avg Monthly Income: ${kpis['avg_monthly_income']:,.2f}"
+    )
+
+    st.divider()
