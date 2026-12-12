@@ -348,3 +348,118 @@ class ReviewManager(DatabaseConnection):
             return review_id
         except Exception as exc:
             raise RuntimeError(f"Failed to submit performance review: {exc}") from exc
+
+
+class AnalyticsManager(DatabaseConnection):
+    """Executes analytical OLAP queries directly against the hr_dw Star Schema."""
+
+    def get_available_years(self) -> list[int]:
+        """Return distinct review years in the Data Warehouse."""
+        try:
+            rows = self.fetch_all(
+                """
+                SELECT DISTINCT dt.year
+                FROM hr_dw.Fact_PerformanceReviews f
+                JOIN hr_dw.Dim_Date dt ON f.date_sk = dt.date_sk
+                ORDER BY dt.year ASC
+                """
+            )
+            return [int(r["year"]) for r in rows]
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load years: {exc}") from exc
+
+    def get_kpi_summary(self, department_name: str = "All") -> dict[str, Any]:
+        """Return headline executive KPIs from Dim_Employee (current) & Fact table."""
+        try:
+            dept_filter = department_name != "All"
+            dept_clause = "AND department_name = %s" if dept_filter else ""
+            emp_params = (department_name,) * 4 if dept_filter else ()
+            # Combine current KPIs and historical SCD2 count into a single Dim_Employee scan
+            emp_row = self.fetch_one(
+                f"""
+                SELECT
+                    SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END) AS total_employees,
+                    ROUND(
+                        100.0 * SUM(CASE WHEN is_current = 1 {dept_clause} AND attrition_flag = 1 THEN 1 ELSE 0 END)
+                        / NULLIF(SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END), 0),
+                        2
+                    ) AS attrition_rate,
+                    ROUND(AVG(CASE WHEN is_current = 1 {dept_clause} THEN monthly_income END), 2) AS avg_monthly_income,
+                    SUM(CASE WHEN is_current = 0 THEN 1 ELSE 0 END) AS scd_historical_versions
+                FROM hr_dw.Dim_Employee
+                """,
+                emp_params,
+            )
+
+            if dept_filter:
+                fact_row = self.fetch_one(
+                    """
+                    SELECT
+                        COUNT(*) AS total_reviews,
+                        ROUND(AVG(f.performance_score), 2) AS avg_performance_score
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                    WHERE dd.department_name = %s
+                    """,
+                    (department_name,),
+                )
+            else:
+                fact_row = self.fetch_one(
+                    """
+                    SELECT
+                        COUNT(*) AS total_reviews,
+                        ROUND(AVG(performance_score), 2) AS avg_performance_score
+                    FROM hr_dw.Fact_PerformanceReviews
+                    """
+                )
+
+            return {
+                "total_employees": int(emp_row["total_employees"] or 0) if emp_row else 0,
+                "attrition_rate": float(emp_row["attrition_rate"] or 0.0) if emp_row else 0.0,
+                "avg_monthly_income": float(emp_row["avg_monthly_income"] or 0.0) if emp_row else 0.0,
+                "total_reviews": int(fact_row["total_reviews"] or 0) if fact_row else 0,
+                "avg_performance_score": float(fact_row["avg_performance_score"] or 0.0) if fact_row else 0.0,
+                "scd_historical_versions": int(emp_row["scd_historical_versions"] or 0) if emp_row else 0,
+            }
+        except Exception as exc:
+            raise RuntimeError(f"Failed to compute KPIs: {exc}") from exc
+
+    def get_yoy_performance_trends(self, department_name: str = "All") -> pd.DataFrame:
+        """Query Year-over-Year performance score trends using CTE + LAG()."""
+        try:
+            where_clause = "WHERE dd.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                WITH yearly_dept_perf AS (
+                    SELECT
+                        dt.year,
+                        dd.department_name,
+                        ROUND(AVG(f.performance_score), 3) AS avg_performance_score,
+                        ROUND(AVG(f.job_satisfaction), 2) AS avg_satisfaction,
+                        COUNT(*) AS total_reviews
+                    FROM hr_dw.Fact_PerformanceReviews f
+                    JOIN hr_dw.Dim_Date dt ON f.date_sk = dt.date_sk
+                    JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                    {where_clause}
+                    GROUP BY dt.year, dd.department_name
+                )
+                SELECT
+                    year,
+                    department_name,
+                    avg_performance_score,
+                    LAG(avg_performance_score) OVER (
+                        PARTITION BY department_name ORDER BY year
+                    ) AS prev_year_score,
+                    ROUND(
+                        avg_performance_score - LAG(avg_performance_score) OVER (
+                            PARTITION BY department_name ORDER BY year
+                        ), 3
+                    ) AS yoy_change,
+                    avg_satisfaction,
+                    total_reviews
+                FROM yearly_dept_perf
+                ORDER BY year ASC, department_name ASC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load YoY performance trends: {exc}") from exc
