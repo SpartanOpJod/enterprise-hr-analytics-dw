@@ -438,3 +438,86 @@ def render_hr_operations(
                 }
                 chosen_label = _as_str(st.selectbox("Recent Employees", list(emp_options.keys())))
                 selected_emp_id = emp_options[chosen_label]
+
+                        if selected_emp_id is not None:
+            emp_row = emp_mgr.get_employee_by_id(selected_emp_id)
+            if emp_row:
+                with st.form("scd2_update_form"):
+                    c1, c2, c3 = st.columns(3)
+                    cur_dept_idx = (
+                        dept_names.index(emp_row["department_name"])
+                        if emp_row["department_name"] in dept_names
+                        else 0
+                    )
+                    new_dept_name = _as_str(c1.selectbox("Department", dept_names, index=cur_dept_idx))
+
+                    role_list = roles if emp_row["job_role"] in roles else [emp_row["job_role"]] + roles
+                    new_role = _as_str(
+                        c2.selectbox("Job Role", role_list, index=role_list.index(emp_row["job_role"]))
+                    )
+                    new_level = c3.number_input(
+                        "Job Level (1-5)", min_value=1, max_value=5, value=int(emp_row["job_level"])
+                    )
+
+                    c4, c5, c6 = st.columns(3)
+                    new_income = c4.number_input(
+                        "Monthly Income ($)",
+                        min_value=500.0,
+                        step=250.0,
+                        value=float(emp_row["monthly_income"]),
+                    )
+                    new_overtime = _as_str(
+                        c5.selectbox(
+                            "Overtime", ["No", "Yes"], index=0 if emp_row["overtime"] == "No" else 1
+                        ),
+                        "No",
+                    )
+                    new_attrition = _as_str(
+                        c6.selectbox(
+                            "Attrition Status",
+                            ["Active (0)", "Attrited (1)"],
+                            index=int(emp_row["attrition_flag"]),
+                        ),
+                        "Active (0)",
+                    )
+
+                    submitted = st.form_submit_button("Save Update (Trigger SCD Type 2)")
+                    if submitted:
+                        try:
+                            emp_mgr.update_employee_scd2(
+                                employee_id=selected_emp_id,
+                                new_department_id=dept_name_to_id[new_dept_name],
+                                new_job_role=new_role,
+                                new_job_level=int(new_level),
+                                new_monthly_income=float(new_income),
+                                new_overtime=new_overtime,
+                                new_attrition_flag=1 if "1" in new_attrition else 0,
+                            )
+                            st.cache_data.clear()
+                            st.session_state["scd2_flash_msg"] = (
+                                f"Updated {emp_row['emp_code']} in OLTP and recorded SCD Type 2 version in Dim_Employee."
+                            )
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(str(exc))
+
+                if flash_msg := st.session_state.pop("scd2_flash_msg", None):
+                    st.success(flash_msg)
+
+                st.markdown("**SCD Type 2 Version Timeline (`hr_dw.Dim_Employee`)**")
+                scd_df = emp_mgr.get_scd2_history(selected_emp_id)
+                if not scd_df.empty:
+                    scd_df["version_status"] = scd_df["is_current"].map(
+                        {1: "ACTIVE (Current)", 0: "EXPIRED (Historical)"}
+                    )
+                    styled_scd = scd_df.style.map(
+                        lambda val: (
+                            "color: #34D399; font-weight: 600;"
+                            if val == "ACTIVE (Current)"
+                            else "color: #FBBF24;"
+                        ),
+                        subset=["version_status"],
+                    )
+                    st.dataframe(styled_scd, use_container_width=True, hide_index=True)
+                else:
+                    st.dataframe(scd_df, use_container_width=True, hide_index=True)
