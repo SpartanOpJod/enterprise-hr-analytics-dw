@@ -366,3 +366,75 @@ def render_analytics_dashboard(
             )
             st.altair_chart(proj_chart, theme=None, use_container_width=True)
             st.dataframe(proj_df, use_container_width=True, hide_index=True)
+
+
+def render_hr_operations(
+    emp_mgr: EmployeeManager, proj_mgr: ProjectManager, rev_mgr: ReviewManager
+) -> None:
+    """Render OLTP forms and SCD Type 2 management."""
+    st.header("HR Operations & SCD Type 2 Management")
+
+    depts = _cached_departments(emp_mgr)
+    dept_name_to_id = {d["department_name"]: d["department_id"] for d in depts}
+    dept_names = list(dept_name_to_id.keys())
+    roles = _cached_job_roles(emp_mgr)
+
+    tab_scd2, tab_onboard, tab_project, tab_review = st.tabs(
+        [
+            "Update Employee (SCD Type 2)",
+            "Onboard Employee",
+            "Projects & Assignments",
+            "Submit Performance Review",
+        ]
+    )
+
+    # Tab 1: Update employee attributes -> runs sp_update_employee_scd2 and shows Dim_Employee timeline
+    with tab_scd2:
+        st.subheader("Update Department / Role / Salary (Triggers SCD Type 2)")
+        st.caption(
+            "Updating Department, Job Role, Job Level, Salary, or Attrition expires the current "
+            "Dim_Employee row (is_current = 0) and inserts a new active version (is_current = 1)."
+        )
+
+        col_s1, col_s2 = st.columns([2, 1])
+        with col_s1:
+            search_q = st.text_input(
+                "Search Employee by Code, Name, or Email",
+                placeholder="e.g. EMP00001 or John",
+            )
+        with col_s2:
+            show_hist_only = st.checkbox("Show sample employees with SCD2 history", value=True)
+
+        # Query only top 25 matches on demand so we never load all 26,000 rows into a dropdown
+        selected_emp_id: int | None = None
+        if search_q.strip():
+            matches = _cached_search_employees(emp_mgr, search_q.strip(), limit=25)
+            if matches:
+                emp_options = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']}, {m['job_role']})": m["employee_id"]
+                    for m in matches
+                }
+                chosen_label = _as_str(st.selectbox("Matching Employees", list(emp_options.keys())))
+                selected_emp_id = emp_options[chosen_label]
+            else:
+                st.warning("No matching employees found.")
+        elif show_hist_only:
+            hist_list = _cached_employees_with_history(emp_mgr, limit=30)
+            if hist_list:
+                emp_options = {
+                    f"{h['emp_code']} - {h['full_name']} ({h['version_count']} SCD2 versions)": h["employee_id"]
+                    for h in hist_list
+                }
+                chosen_label = _as_str(
+                    st.selectbox("Employees with Existing SCD Type 2 History", list(emp_options.keys()))
+                )
+                selected_emp_id = emp_options[chosen_label]
+        else:
+            recent = _cached_search_employees(emp_mgr, "", limit=25)
+            if recent:
+                emp_options = {
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']})": m["employee_id"]
+                    for m in recent
+                }
+                chosen_label = _as_str(st.selectbox("Recent Employees", list(emp_options.keys())))
+                selected_emp_id = emp_options[chosen_label]
