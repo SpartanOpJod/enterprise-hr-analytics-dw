@@ -566,3 +566,29 @@ class AnalyticsManager(DatabaseConnection):
             return self.fetch_dataframe(query, params)
         except Exception as exc:
             raise RuntimeError(f"Failed to load attrition analysis: {exc}") from exc
+
+    def get_project_bottleneck_analysis(self, department_name: str = "All") -> pd.DataFrame:
+        """Analyze project workload (allocation %) vs performance & delivery status."""
+        try:
+            where_clause = "WHERE dd.department_name = %s" if department_name != "All" else ""
+            params = (department_name,) if department_name != "All" else ()
+            query = f"""
+                SELECT
+                    dp.project_code,
+                    dp.project_name,
+                    dp.status,
+                    COUNT(DISTINCT f.emp_sk) AS staff_count,
+                    COUNT(f.review_sk) AS review_count,
+                    ROUND(AVG(f.allocation_pct), 1) AS avg_allocation_pct,
+                    ROUND(AVG(f.performance_score), 2) AS avg_performance_score,
+                    ROUND(AVG(f.work_life_balance), 2) AS avg_work_life_balance
+                FROM hr_dw.Fact_PerformanceReviews f
+                JOIN hr_dw.Dim_Project dp ON f.project_sk = dp.project_sk
+                JOIN hr_dw.Dim_Department dd ON f.dept_sk = dd.dept_sk
+                {where_clause}
+                GROUP BY dp.project_sk, dp.project_code, dp.project_name, dp.status
+                ORDER BY avg_allocation_pct DESC, avg_performance_score ASC
+            """
+            return self.fetch_dataframe(query, params)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load project bottleneck analysis: {exc}") from exc
