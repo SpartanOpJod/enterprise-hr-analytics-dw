@@ -53,3 +53,18 @@ PROJECT_CATALOG: dict[str, list[tuple[str, str, str]]] = {
         ("PRJ-HR-06", "Hybrid Workforce Policy", "On Hold"),
     ],
 }
+
+ROLE_PROMOTION_MAP: dict[str, tuple[str, str]] = {
+    "Sales Representative": ("Sales", "Sales Executive"),
+    "Sales Executive": ("Sales", "Manager"),
+    "Laboratory Technician": ("Research & Development", "Research Scientist"),
+    "Research Scientist": ("Research & Development", "Research Director"),
+    "Healthcare Representative": ("Research & Development", "Manufacturing Director"),
+    "Human Resources": ("Human Resources", "Manager"),
+}
+
+TRANSFER_TARGETS: dict[str, tuple[str, str]] = {
+    "Sales": ("Research & Development", "Healthcare Representative"),
+    "Research & Development": ("Sales", "Sales Executive"),
+    "Human Resources": ("Sales", "Sales Executive"),
+}
