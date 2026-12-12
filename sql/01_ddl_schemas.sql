@@ -96,3 +96,41 @@ CREATE TABLE projects (
     INDEX idx_proj_dept (department_id),
     INDEX idx_proj_status (status)
 ) ENGINE=InnoDB;
+
+CREATE TABLE assignments (
+    assignment_id INT AUTO_INCREMENT PRIMARY KEY,
+    employee_id INT NOT NULL,
+    project_id INT NOT NULL,
+    role_on_project VARCHAR(80) NOT NULL DEFAULT 'Contributor',
+    allocation_pct INT NOT NULL DEFAULT 50,
+    assigned_date DATE NOT NULL,
+    CONSTRAINT fk_assign_emp FOREIGN KEY (employee_id)
+        REFERENCES employees(employee_id)
+        ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_assign_proj FOREIGN KEY (project_id)
+        REFERENCES projects(project_id)
+        ON UPDATE CASCADE ON DELETE CASCADE,
+    UNIQUE KEY uq_emp_project (employee_id, project_id),
+    INDEX idx_assign_proj (project_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE performance_reviews (
+    review_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    employee_id INT NOT NULL,
+    project_id INT NOT NULL,
+    review_date DATE NOT NULL,
+    performance_score DECIMAL(4, 2) NOT NULL,
+    job_satisfaction INT NOT NULL,
+    work_life_balance INT NOT NULL,
+    reviewer_notes VARCHAR(255) NULL,
+    -- Tracks which OLTP reviews still need to be pushed into hr_dw.Fact_PerformanceReviews
+    is_synced_to_dw TINYINT(1) NOT NULL DEFAULT 0,
+    CONSTRAINT fk_rev_emp FOREIGN KEY (employee_id)
+        REFERENCES employees(employee_id)
+        ON UPDATE CASCADE ON DELETE CASCADE,
+    CONSTRAINT fk_rev_proj FOREIGN KEY (project_id)
+        REFERENCES projects(project_id)
+        ON UPDATE CASCADE ON DELETE RESTRICT,
+    INDEX idx_rev_emp_date (employee_id, review_date),
+    INDEX idx_rev_sync (is_synced_to_dw)
+) ENGINE=InnoDB;
