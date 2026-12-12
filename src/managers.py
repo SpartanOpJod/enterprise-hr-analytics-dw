@@ -316,3 +316,35 @@ class ProjectManager(DatabaseConnection):
             )
         except Exception as exc:
             raise RuntimeError(f"Failed to assign employee to project: {exc}") from exc
+
+
+class ReviewManager(DatabaseConnection):
+    """Handles OLTP performance review submission and DW fact sync."""
+
+    def submit_review(self, review: Review) -> int:
+        """Insert a performance review into OLTP and sync to Fact_PerformanceReviews."""
+        review.validate()
+        try:
+            query = """
+                INSERT INTO hr_oltp.performance_reviews (
+                    employee_id, project_id, review_date, performance_score,
+                    job_satisfaction, work_life_balance, reviewer_notes, is_synced_to_dw
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 0)
+            """
+            review_id = self.insert_and_get_id(
+                query,
+                (
+                    int(review.employee_id),
+                    int(review.project_id),
+                    review.review_date,
+                    float(review.performance_score),
+                    int(review.job_satisfaction),
+                    int(review.work_life_balance),
+                    review.reviewer_notes.strip(),
+                ),
+            )
+            self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
+            review.review_id = review_id
+            return review_id
+        except Exception as exc:
+            raise RuntimeError(f"Failed to submit performance review: {exc}") from exc
