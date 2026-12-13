@@ -404,6 +404,21 @@ class ProjectManager(DatabaseConnection):
         except Exception as exc:
             raise RuntimeError(f"Failed to assign employee to project: {exc}") from exc
 
+    def get_employee_assignments(self, employee_id: int) -> dict[int, int]:
+        """Return {project_id: allocation_pct} for projects assigned to an employee."""
+        try:
+            rows = self.fetch_all(
+                """
+                SELECT project_id, allocation_pct
+                FROM hr_oltp.assignments
+                WHERE employee_id = %s
+                """,
+                (int(employee_id),),
+            )
+            return {int(r["project_id"]): int(r["allocation_pct"]) for r in rows}
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load employee assignments: {exc}") from exc
+
 
 class ReviewManager(DatabaseConnection):
     """Handles OLTP performance review submission and DW fact sync."""
@@ -420,6 +435,13 @@ class ReviewManager(DatabaseConnection):
                     e.attrition_flag,
                     p.project_code,
                     (
+                        SELECT a.allocation_pct
+                        FROM hr_oltp.assignments a
+                        WHERE a.employee_id = %s
+                          AND a.project_id = %s
+                        LIMIT 1
+                    ) AS assigned_alloc,
+                    (
                         SELECT COUNT(*)
                         FROM hr_oltp.performance_reviews pr
                         WHERE pr.employee_id = %s
@@ -431,6 +453,8 @@ class ReviewManager(DatabaseConnection):
                 WHERE e.employee_id = %s
                 """,
                 (
+                    int(review.employee_id),
+                    int(review.project_id),
                     int(review.employee_id),
                     int(review.project_id),
                     review.review_date,
@@ -446,6 +470,11 @@ class ReviewManager(DatabaseConnection):
                 )
             if check["project_code"] is None:
                 raise ValueError(f"Project ID {review.project_id} does not exist.")
+            if check["assigned_alloc"] is None:
+                raise ValueError(
+                    f"Cannot submit review: {check['emp_code']} is not assigned to {check['project_code']}. "
+                    "Assign them in 'Projects & Assignments' first."
+                )
             hire_dt = check["hire_date"]
             if hire_dt is not None and review.review_date < hire_dt:
                 raise ValueError(

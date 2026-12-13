@@ -16,7 +16,7 @@ import src.models as _src_models
 from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
 from src.models import VALID_PROJECT_STATUSES
 
-_APP_CODE_VER = "2026-12-13-v7"
+_APP_CODE_VER = "2026-12-13-v8"
 
 
 st.set_page_config(
@@ -151,6 +151,11 @@ def _cached_search_employees(
 @st.cache_data(ttl=120)
 def _cached_projects(_proj_mgr: ProjectManager) -> list[dict[str, Any]]:
     return _proj_mgr.get_projects()
+
+
+@st.cache_data(ttl=120)
+def _cached_emp_assignments(_proj_mgr: ProjectManager, employee_id: int) -> dict[int, int]:
+    return _proj_mgr.get_employee_assignments(employee_id)
 
 
 @st.cache_data(ttl=120)
@@ -833,23 +838,43 @@ def render_hr_operations(
 
         if rev_matches and projects:
             rev_emp_by_id = {m["employee_id"]: m for m in rev_matches}
+            emp_map = {
+                (
+                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']}, "
+                    f"{'Resigned' if int(m['attrition_flag']) == 1 else 'Active'})"
+                ): m["employee_id"]
+                for m in rev_matches
+            }
+            sel_emp = _as_str(st.selectbox("Employee", list(emp_map.keys()), key="rev_emp_select"))
+            target_rev_emp_id = emp_map[sel_emp]
+            target_rev_emp = rev_emp_by_id[target_rev_emp_id]
+            assigned_map = _cached_emp_assignments(proj_mgr, target_rev_emp_id)
+
+            if not assigned_map:
+                st.info(
+                    f"{target_rev_emp['emp_code']} has no project assignments yet. "
+                    "Assign them in 'Projects & Assignments' before submitting a review."
+                )
+
+            ordered_projects = sorted(
+                projects,
+                key=lambda p: (0 if p["project_id"] in assigned_map else 1, -int(p["project_id"])),
+            )
+            proj_map = {
+                (
+                    f"{p['project_code']} - {p['project_name']} "
+                    f"(Assigned: {assigned_map[p['project_id']]}%, {p['status']})"
+                    if p["project_id"] in assigned_map
+                    else f"{p['project_code']} - {p['project_name']} (Not Assigned, {p['status']})"
+                ): p["project_id"]
+                for p in ordered_projects
+            }
+
             with st.form("review_form", clear_on_submit=True):
-                emp_map = {
-                    (
-                        f"{m['emp_code']} - {m['full_name']} ({m['department_name']}, "
-                        f"{'Resigned' if int(m['attrition_flag']) == 1 else 'Active'})"
-                    ): m["employee_id"]
-                    for m in rev_matches
-                }
-                proj_map = {
-                    f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]
-                    for p in projects
-                }
-                c1, c2, c3 = st.columns(3)
-                sel_emp = _as_str(c1.selectbox("Employee", list(emp_map.keys())))
-                sel_proj = _as_str(c2.selectbox("Project", list(proj_map.keys())))
+                c1, c2 = st.columns(2)
+                sel_proj = _as_str(c1.selectbox("Project", list(proj_map.keys())))
                 rev_dt = _as_date(
-                    c3.date_input("Review Date", value=date.today(), min_value=date(2000, 1, 1))
+                    c2.date_input("Review Date", value=date.today(), min_value=date(2000, 1, 1))
                 )
 
                 c4, c5, c6 = st.columns(3)
@@ -866,10 +891,19 @@ def render_hr_operations(
 
                 if st.form_submit_button("Submit Review"):
                     try:
-                        target_rev_emp = rev_emp_by_id[emp_map[sel_emp]]
+                        selected_pid = proj_map[sel_proj]
+                        selected_pcode = next(
+                            (p["project_code"] for p in projects if p["project_id"] == selected_pid),
+                            str(selected_pid),
+                        )
                         if int(target_rev_emp.get("attrition_flag") or 0) == 1:
                             raise ValueError(
                                 f"Cannot submit a new review for resigned/attrited employee ({target_rev_emp['emp_code']})."
+                            )
+                        if selected_pid not in assigned_map:
+                            raise ValueError(
+                                f"Cannot submit review: {target_rev_emp['emp_code']} is not assigned to {selected_pcode}. "
+                                "Assign them in 'Projects & Assignments' first."
                             )
                         rev_hire = target_rev_emp.get("hire_date")
                         if rev_hire is not None and rev_dt < rev_hire:
@@ -877,8 +911,8 @@ def render_hr_operations(
                                 f"Review date ({rev_dt}) cannot be earlier than hire date ({rev_hire})."
                             )
                         rev = _src_models.Review(
-                            employee_id=emp_map[sel_emp],
-                            project_id=proj_map[sel_proj],
+                            employee_id=target_rev_emp_id,
+                            project_id=selected_pid,
                             review_date=rev_dt,
                             performance_score=float(perf_score),
                             job_satisfaction=int(job_sat),
