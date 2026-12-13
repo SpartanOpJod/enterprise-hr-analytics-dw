@@ -702,7 +702,10 @@ def render_hr_operations(
             if emp_matches and projects:
                 with st.form("assign_form"):
                     emp_map = {
-                        f"{m['emp_code']} - {m['full_name']}": m["employee_id"] for m in emp_matches
+                        f"{m['emp_code']} - {m['full_name']} ({'Resigned' if int(m['attrition_flag']) == 1 else 'Active'})": m[
+                            "employee_id"
+                        ]
+                        for m in emp_matches
                     }
                     proj_map = {
                         f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]

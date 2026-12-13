@@ -295,6 +295,31 @@ class ProjectManager(DatabaseConnection):
         if not (10 <= int(allocation_pct) <= 100):
             raise ValueError("Allocation percentage must be between 10 and 100.")
         try:
+            # Verify employee is active and project is open for staffing in one round-trip
+            check = self.fetch_one(
+                """
+                SELECT
+                    (SELECT emp_code FROM hr_oltp.employees WHERE employee_id = %s) AS emp_code,
+                    (SELECT attrition_flag FROM hr_oltp.employees WHERE employee_id = %s) AS attrition_flag,
+                    (SELECT project_code FROM hr_oltp.projects WHERE project_id = %s) AS project_code,
+                    (SELECT status FROM hr_oltp.projects WHERE project_id = %s) AS project_status
+                """,
+                (int(employee_id), int(employee_id), int(project_id), int(project_id)),
+            )
+            if not check or check["emp_code"] is None:
+                raise ValueError(f"Employee ID {employee_id} does not exist.")
+            if int(check["attrition_flag"] or 0) == 1:
+                raise ValueError(
+                    f"Cannot assign resigned/attrited employee ({check['emp_code']}) to a project."
+                )
+            if check["project_code"] is None:
+                raise ValueError(f"Project ID {project_id} does not exist.")
+            if check["project_status"] in ("Completed", "On Hold"):
+                raise ValueError(
+                    f"Cannot assign employees to '{check['project_code']}' because its status is "
+                    f"'{check['project_status']}'. Only Active or Delayed projects accept assignments."
+                )
+
             query = """
                 INSERT INTO hr_oltp.assignments (
                     employee_id, project_id, role_on_project, allocation_pct, assigned_date
@@ -314,6 +339,8 @@ class ProjectManager(DatabaseConnection):
                     assigned_date,
                 ),
             )
+        except ValueError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Failed to assign employee to project: {exc}") from exc
 
