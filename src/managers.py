@@ -356,8 +356,8 @@ class ProjectManager(DatabaseConnection):
                 raise ValueError(f"Project ID {project_id} does not exist.")
             if check["project_status"] in ("Completed", "On Hold"):
                 raise ValueError(
-                    f"Cannot assign an employee to a completed or {check['project_status'].lower()} project "
-                    f"('{check['project_code']}'). Only Active or Delayed projects accept assignments."
+                    f"Cannot assign an employee to a completed or expired/on-hold project "
+                    f"('{check['project_code']}', status: {check['project_status']})."
                 )
             proj_end_dt = check["project_end_date"]
             if proj_end_dt is not None and (proj_end_dt < date.today() or assigned_date > proj_end_dt):
