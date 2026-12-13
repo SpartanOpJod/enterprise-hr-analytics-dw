@@ -713,7 +713,10 @@ def render_hr_operations(
                         for m in emp_matches
                     }
                     proj_map = {
-                        f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]
+                        (
+                            f"{p['project_code']} - {p['project_name']} "
+                            f"({'Expired: ' + str(p['end_date']) if p['status'] not in ('Completed', 'On Hold') and p.get('end_date') and p['end_date'] < date.today() else p['status']})"
+                        ): p["project_id"]
                         for p in projects
                     }
                     sel_emp = _as_str(st.selectbox("Employee", list(emp_map.keys())))

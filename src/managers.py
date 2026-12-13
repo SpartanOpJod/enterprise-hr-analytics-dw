@@ -324,6 +324,7 @@ class ProjectManager(DatabaseConnection):
                     (SELECT project_code FROM hr_oltp.projects WHERE project_id = %s) AS project_code,
                     (SELECT status FROM hr_oltp.projects WHERE project_id = %s) AS project_status,
                     (SELECT start_date FROM hr_oltp.projects WHERE project_id = %s) AS project_start_date,
+                    (SELECT end_date FROM hr_oltp.projects WHERE project_id = %s) AS project_end_date,
                     (
                         SELECT COALESCE(SUM(a.allocation_pct), 0)
                         FROM hr_oltp.assignments a
@@ -337,6 +338,7 @@ class ProjectManager(DatabaseConnection):
                     int(employee_id),
                     int(employee_id),
                     int(employee_id),
+                    int(project_id),
                     int(project_id),
                     int(project_id),
                     int(project_id),
@@ -354,8 +356,14 @@ class ProjectManager(DatabaseConnection):
                 raise ValueError(f"Project ID {project_id} does not exist.")
             if check["project_status"] in ("Completed", "On Hold"):
                 raise ValueError(
-                    f"Cannot assign employees to '{check['project_code']}' because its status is "
-                    f"'{check['project_status']}'. Only Active or Delayed projects accept assignments."
+                    f"Cannot assign an employee to a completed or {check['project_status'].lower()} project "
+                    f"('{check['project_code']}'). Only Active or Delayed projects accept assignments."
+                )
+            proj_end_dt = check["project_end_date"]
+            if proj_end_dt is not None and (proj_end_dt < date.today() or assigned_date > proj_end_dt):
+                raise ValueError(
+                    f"Cannot assign an employee to a completed or expired project "
+                    f"('{check['project_code']}' ended on {proj_end_dt})."
                 )
             if check["hire_date"] is not None and assigned_date < check["hire_date"]:
                 raise ValueError(
