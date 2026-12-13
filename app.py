@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import importlib
 import re
 from typing import Any
 
@@ -10,8 +11,12 @@ import altair as alt
 import streamlit as st
 
 from src.db_manager import DatabaseConnection
+import src.managers as _src_managers
+import src.models as _src_models
 from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
-from src.models import Employee, Project, Review, VALID_PROJECT_STATUSES
+from src.models import VALID_PROJECT_STATUSES
+
+_APP_CODE_VER = "2026-12-13-v6"
 
 
 st.set_page_config(
@@ -83,13 +88,22 @@ def style_dark_chart(chart: alt.Chart) -> Any:
 
 
 @st.cache_resource
-def get_managers() -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
-    """Instantiate DAL managers backed by the Singleton DatabaseConnection."""
+def get_managers(
+    _code_ver: str = _APP_CODE_VER,
+) -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
+    """Instantiate DAL managers backed by the Singleton DatabaseConnection.
+
+    Reloads src.models and src.managers once per code version so Streamlit Cloud
+    hot-reloads never keep stale Manager code cached across git pushes.
+    """
+    importlib.reload(_src_models)
+    importlib.reload(_src_managers)
+    st.cache_data.clear()
     return (
-        EmployeeManager(),
-        ProjectManager(),
-        ReviewManager(),
-        AnalyticsManager(),
+        _src_managers.EmployeeManager(),
+        _src_managers.ProjectManager(),
+        _src_managers.ReviewManager(),
+        _src_managers.AnalyticsManager(),
     )
 
 
@@ -611,7 +625,7 @@ def render_hr_operations(
 
             if st.form_submit_button("Onboard Employee"):
                 try:
-                    emp = Employee(
+                    emp = _src_models.Employee(
                         emp_code=emp_code.strip().upper(),
                         first_name=first_name,
                         last_name=last_name,
@@ -675,7 +689,7 @@ def render_hr_operations(
 
                 if st.form_submit_button("Create Project"):
                     try:
-                        proj = Project(
+                        proj = _src_models.Project(
                             project_code=p_code.strip().upper(),
                             project_name=p_name,
                             department_id=dept_name_to_id[p_dept],
@@ -705,6 +719,8 @@ def render_hr_operations(
             projects = _cached_projects(proj_mgr)
 
             if emp_matches and projects:
+                emp_by_id = {m["employee_id"]: m for m in emp_matches}
+                proj_by_id = {p["project_id"]: p for p in projects}
                 with st.form("assign_form"):
                     emp_map = {
                         f"{m['emp_code']} - {m['full_name']} ({'Resigned' if int(m['attrition_flag']) == 1 else 'Active'})": m[
@@ -734,6 +750,34 @@ def render_hr_operations(
 
                     if st.form_submit_button("Assign to Project"):
                         try:
+                            target_emp = emp_by_id[emp_map[sel_emp]]
+                            target_proj = proj_by_id[proj_map[sel_proj]]
+                            if int(target_emp.get("attrition_flag") or 0) == 1:
+                                raise ValueError(
+                                    f"Cannot assign resigned/attrited employee ({target_emp['emp_code']}) to a project."
+                                )
+                            if target_proj["status"] in ("Completed", "On Hold"):
+                                raise ValueError(
+                                    f"Cannot assign an employee to a completed or expired/on-hold project "
+                                    f"('{target_proj['project_code']}', status: {target_proj['status']})."
+                                )
+                            proj_end = target_proj.get("end_date")
+                            if proj_end is not None and (proj_end < date.today() or assign_dt > proj_end):
+                                raise ValueError(
+                                    f"Cannot assign an employee to a completed or expired project "
+                                    f"('{target_proj['project_code']}' ended on {proj_end})."
+                                )
+                            emp_hire = target_emp.get("hire_date")
+                            if emp_hire is not None and assign_dt < emp_hire:
+                                raise ValueError(
+                                    f"Assigned date ({assign_dt}) cannot be earlier than employee hire date ({emp_hire})."
+                                )
+                            proj_start = target_proj.get("start_date")
+                            if proj_start is not None and assign_dt < proj_start:
+                                raise ValueError(
+                                    f"Assigned date ({assign_dt}) cannot be earlier than project start date ({proj_start})."
+                                )
+
                             proj_mgr.assign_employee(
                                 employee_id=emp_map[sel_emp],
                                 project_id=proj_map[sel_proj],
@@ -763,6 +807,7 @@ def render_hr_operations(
         projects = _cached_projects(proj_mgr)
 
         if rev_matches and projects:
+            rev_emp_by_id = {m["employee_id"]: m for m in rev_matches}
             with st.form("review_form", clear_on_submit=True):
                 emp_map = {
                     (
@@ -796,7 +841,17 @@ def render_hr_operations(
 
                 if st.form_submit_button("Submit Review"):
                     try:
-                        rev = Review(
+                        target_rev_emp = rev_emp_by_id[emp_map[sel_emp]]
+                        if int(target_rev_emp.get("attrition_flag") or 0) == 1:
+                            raise ValueError(
+                                f"Cannot submit a new review for resigned/attrited employee ({target_rev_emp['emp_code']})."
+                            )
+                        rev_hire = target_rev_emp.get("hire_date")
+                        if rev_hire is not None and rev_dt < rev_hire:
+                            raise ValueError(
+                                f"Review date ({rev_dt}) cannot be earlier than hire date ({rev_hire})."
+                            )
+                        rev = _src_models.Review(
                             employee_id=emp_map[sel_emp],
                             project_id=proj_map[sel_proj],
                             review_date=rev_dt,
