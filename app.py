@@ -16,7 +16,7 @@ import src.models as _src_models
 from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
 from src.models import VALID_PROJECT_STATUSES
 
-_APP_CODE_VER = "2026-12-13-v6"
+_APP_CODE_VER = "2026-12-13-v7"
 
 
 st.set_page_config(
@@ -521,25 +521,50 @@ def render_hr_operations(
                     submitted = st.form_submit_button("Save Update (Trigger SCD Type 2)")
                     if submitted:
                         try:
-                            emp_mgr.update_employee_scd2(
-                                employee_id=selected_emp_id,
-                                new_department_id=dept_name_to_id[new_dept_name],
-                                new_job_role=new_role,
-                                new_job_level=int(new_level),
-                                new_monthly_income=float(new_income),
-                                new_overtime=new_overtime,
-                                new_attrition_flag=1 if "1" in new_attrition else 0,
+                            target_dept_id = dept_name_to_id[new_dept_name]
+                            target_attrition = 1 if "1" in new_attrition else 0
+                            scd_changed = (
+                                int(emp_row["department_id"]) != int(target_dept_id)
+                                or str(emp_row["job_role"]) != str(new_role)
+                                or int(emp_row["job_level"]) != int(new_level)
+                                or round(float(emp_row["monthly_income"]), 2) != round(float(new_income), 2)
+                                or int(emp_row["attrition_flag"]) != int(target_attrition)
                             )
-                            st.cache_data.clear()
-                            st.session_state["scd2_flash_msg"] = (
-                                f"Updated {emp_row['emp_code']} in OLTP and recorded SCD Type 2 version in Dim_Employee."
-                            )
-                            st.rerun()
+                            overtime_changed = str(emp_row["overtime"]) != str(new_overtime)
+
+                            if not scd_changed and not overtime_changed:
+                                st.info(
+                                    f"No changes detected for {emp_row['emp_code']} — record not modified "
+                                    "(existing SCD Type 2 version kept)."
+                                )
+                            else:
+                                emp_mgr.update_employee_scd2(
+                                    employee_id=selected_emp_id,
+                                    new_department_id=target_dept_id,
+                                    new_job_role=new_role,
+                                    new_job_level=int(new_level),
+                                    new_monthly_income=float(new_income),
+                                    new_overtime=new_overtime,
+                                    new_attrition_flag=target_attrition,
+                                )
+                                st.cache_data.clear()
+                                if scd_changed:
+                                    st.session_state["scd2_flash_msg"] = (
+                                        f"Updated {emp_row['emp_code']} in OLTP and recorded SCD Type 2 version in Dim_Employee."
+                                    )
+                                else:
+                                    st.session_state["scd2_info_msg"] = (
+                                        f"Updated Overtime for {emp_row['emp_code']} in place "
+                                        "(no tracked SCD Type 2 attribute changed; same surrogate key kept)."
+                                    )
+                                st.rerun()
                         except Exception as exc:
                             st.error(str(exc))
 
                 if flash_msg := st.session_state.pop("scd2_flash_msg", None):
                     st.success(flash_msg)
+                if info_msg := st.session_state.pop("scd2_info_msg", None):
+                    st.info(info_msg)
 
                 st.markdown("**SCD Type 2 Version Timeline (`hr_dw.Dim_Employee`)**")
                 scd_df = emp_mgr.get_scd2_history(selected_emp_id)
