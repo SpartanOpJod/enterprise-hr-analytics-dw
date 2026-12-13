@@ -142,6 +142,16 @@ class EmployeeManager(DatabaseConnection):
             emp.employee_id = new_emp_id
             return new_emp_id
         except Exception as exc:
+            msg = str(exc)
+            lower = msg.lower()
+            if "1062" in msg or "duplicate entry" in lower:
+                if "email" in lower:
+                    raise ValueError(
+                        f"Email '{emp.email.strip()}' is already registered to another employee."
+                    ) from exc
+                raise ValueError(
+                    f"Employee Code '{emp.emp_code.strip()}' already exists."
+                ) from exc
             raise RuntimeError(f"Failed to onboard employee: {exc}") from exc
 
     def update_employee_scd2(
@@ -281,6 +291,11 @@ class ProjectManager(DatabaseConnection):
             project.project_id = project_id
             return project_id
         except Exception as exc:
+            msg = str(exc)
+            if "1062" in msg or "duplicate entry" in msg.lower():
+                raise ValueError(
+                    f"Project Code '{project.project_code.strip()}' already exists."
+                ) from exc
             raise RuntimeError(f"Failed to create project: {exc}") from exc
 
     def assign_employee(
@@ -299,16 +314,35 @@ class ProjectManager(DatabaseConnection):
         if not (10 <= int(allocation_pct) <= 100):
             raise ValueError("Allocation percentage must be between 10 and 100.")
         try:
-            # Verify employee is active and project is open for staffing in one round-trip
+            # Verify employee is active, project is open, dates match, and total active allocation <= 100%
             check = self.fetch_one(
                 """
                 SELECT
                     (SELECT emp_code FROM hr_oltp.employees WHERE employee_id = %s) AS emp_code,
                     (SELECT attrition_flag FROM hr_oltp.employees WHERE employee_id = %s) AS attrition_flag,
+                    (SELECT hire_date FROM hr_oltp.employees WHERE employee_id = %s) AS hire_date,
                     (SELECT project_code FROM hr_oltp.projects WHERE project_id = %s) AS project_code,
-                    (SELECT status FROM hr_oltp.projects WHERE project_id = %s) AS project_status
+                    (SELECT status FROM hr_oltp.projects WHERE project_id = %s) AS project_status,
+                    (SELECT start_date FROM hr_oltp.projects WHERE project_id = %s) AS project_start_date,
+                    (
+                        SELECT COALESCE(SUM(a.allocation_pct), 0)
+                        FROM hr_oltp.assignments a
+                        JOIN hr_oltp.projects p ON a.project_id = p.project_id
+                        WHERE a.employee_id = %s
+                          AND a.project_id <> %s
+                          AND p.status IN ('Active', 'Delayed')
+                    ) AS other_active_alloc
                 """,
-                (int(employee_id), int(employee_id), int(project_id), int(project_id)),
+                (
+                    int(employee_id),
+                    int(employee_id),
+                    int(employee_id),
+                    int(project_id),
+                    int(project_id),
+                    int(project_id),
+                    int(employee_id),
+                    int(project_id),
+                ),
             )
             if not check or check["emp_code"] is None:
                 raise ValueError(f"Employee ID {employee_id} does not exist.")
@@ -322,6 +356,20 @@ class ProjectManager(DatabaseConnection):
                 raise ValueError(
                     f"Cannot assign employees to '{check['project_code']}' because its status is "
                     f"'{check['project_status']}'. Only Active or Delayed projects accept assignments."
+                )
+            if check["hire_date"] is not None and assigned_date < check["hire_date"]:
+                raise ValueError(
+                    f"Assigned date ({assigned_date}) cannot be earlier than employee hire date ({check['hire_date']})."
+                )
+            if check["project_start_date"] is not None and assigned_date < check["project_start_date"]:
+                raise ValueError(
+                    f"Assigned date ({assigned_date}) cannot be earlier than project start date ({check['project_start_date']})."
+                )
+            other_alloc = int(check["other_active_alloc"] or 0)
+            if other_alloc + int(allocation_pct) > 100:
+                raise ValueError(
+                    f"Total active allocation would reach {other_alloc + int(allocation_pct)}% "
+                    f"({check['emp_code']} already holds {other_alloc}% across other open projects; max 100%)."
                 )
 
             query = """
@@ -362,12 +410,25 @@ class ReviewManager(DatabaseConnection):
                     e.emp_code,
                     e.hire_date,
                     e.attrition_flag,
-                    p.project_code
+                    p.project_code,
+                    (
+                        SELECT COUNT(*)
+                        FROM hr_oltp.performance_reviews pr
+                        WHERE pr.employee_id = %s
+                          AND pr.project_id = %s
+                          AND pr.review_date = %s
+                    ) AS dup_count
                 FROM hr_oltp.employees e
                 LEFT JOIN hr_oltp.projects p ON p.project_id = %s
                 WHERE e.employee_id = %s
                 """,
-                (int(review.project_id), int(review.employee_id)),
+                (
+                    int(review.employee_id),
+                    int(review.project_id),
+                    review.review_date,
+                    int(review.project_id),
+                    int(review.employee_id),
+                ),
             )
             if not check:
                 raise ValueError(f"Employee ID {review.employee_id} does not exist.")
@@ -381,6 +442,11 @@ class ReviewManager(DatabaseConnection):
             if hire_dt is not None and review.review_date < hire_dt:
                 raise ValueError(
                     f"Review date ({review.review_date}) cannot be earlier than hire date ({hire_dt})."
+                )
+            if int(check["dup_count"] or 0) > 0:
+                raise ValueError(
+                    f"A performance review for {check['emp_code']} on {check['project_code']} "
+                    f"dated {review.review_date} already exists."
                 )
 
             query = """
