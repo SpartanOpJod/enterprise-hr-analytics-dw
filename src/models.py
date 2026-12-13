@@ -64,6 +64,8 @@ class Employee:
             raise ValueError("Monthly income must be between $500 and $1,000,000.")
         if self.overtime not in ("Yes", "No"):
             raise ValueError("Overtime must be 'Yes' or 'No'.")
+        if int(self.attrition_flag) not in (0, 1):
+            raise ValueError("Attrition flag must be 0 (Active) or 1 (Attrited).")
 
     def annual_salary(self) -> float:
         """Return annualized compensation."""

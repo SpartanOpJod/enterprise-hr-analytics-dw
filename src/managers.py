@@ -160,6 +160,10 @@ class EmployeeManager(DatabaseConnection):
             raise ValueError("Monthly income must be between $500 and $1,000,000.")
         if not (1 <= int(new_job_level) <= 5):
             raise ValueError("Job level must be between 1 and 5.")
+        if new_overtime not in ("Yes", "No"):
+            raise ValueError("Overtime must be 'Yes' or 'No'.")
+        if int(new_attrition_flag) not in (0, 1):
+            raise ValueError("Attrition flag must be 0 (Active) or 1 (Attrited).")
         try:
             args = (
                 int(employee_id),
@@ -352,6 +356,33 @@ class ReviewManager(DatabaseConnection):
         """Insert a performance review into OLTP and sync to Fact_PerformanceReviews."""
         review.validate()
         try:
+            check = self.fetch_one(
+                """
+                SELECT
+                    e.emp_code,
+                    e.hire_date,
+                    e.attrition_flag,
+                    p.project_code
+                FROM hr_oltp.employees e
+                LEFT JOIN hr_oltp.projects p ON p.project_id = %s
+                WHERE e.employee_id = %s
+                """,
+                (int(review.project_id), int(review.employee_id)),
+            )
+            if not check:
+                raise ValueError(f"Employee ID {review.employee_id} does not exist.")
+            if int(check["attrition_flag"] or 0) == 1:
+                raise ValueError(
+                    f"Cannot submit a new review for resigned/attrited employee ({check['emp_code']})."
+                )
+            if check["project_code"] is None:
+                raise ValueError(f"Project ID {review.project_id} does not exist.")
+            hire_dt = check["hire_date"]
+            if hire_dt is not None and review.review_date < hire_dt:
+                raise ValueError(
+                    f"Review date ({review.review_date}) cannot be earlier than hire date ({hire_dt})."
+                )
+
             query = """
                 INSERT INTO hr_oltp.performance_reviews (
                     employee_id, project_id, review_date, performance_score,
@@ -373,6 +404,8 @@ class ReviewManager(DatabaseConnection):
             self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
             review.review_id = review_id
             return review_id
+        except ValueError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Failed to submit performance review: {exc}") from exc
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import re
 from typing import Any
 
 import altair as alt
@@ -189,6 +190,10 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
         if st.button("Reconnect MySQL"):
             if not host.strip() or not user.strip():
                 st.sidebar.error("Host and User are required.")
+            elif not re.match(r"^[A-Za-z0-9.\-:]+$", host.strip()):
+                st.sidebar.error(
+                    "Invalid Host format. Enter a valid hostname or IP address without spaces."
+                )
             else:
                 st.session_state.pop("_dw_ready", None)
                 st.cache_data.clear()
@@ -737,6 +742,10 @@ def render_hr_operations(
                             st.success("Project assignment saved in OLTP.")
                         except Exception as exc:
                             st.error(str(exc))
+            elif not emp_matches:
+                st.warning("No matching employees found.")
+            else:
+                st.warning("No projects available yet. Create a project first.")
 
     # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
     elif active_tab == tab_options[3]:
@@ -753,11 +762,14 @@ def render_hr_operations(
         if rev_matches and projects:
             with st.form("review_form", clear_on_submit=True):
                 emp_map = {
-                    f"{m['emp_code']} - {m['full_name']} ({m['department_name']})": m["employee_id"]
+                    (
+                        f"{m['emp_code']} - {m['full_name']} ({m['department_name']}, "
+                        f"{'Resigned' if int(m['attrition_flag']) == 1 else 'Active'})"
+                    ): m["employee_id"]
                     for m in rev_matches
                 }
                 proj_map = {
-                    f"{p['project_code']} - {p['project_name']}": p["project_id"]
+                    f"{p['project_code']} - {p['project_name']} ({p['status']})": p["project_id"]
                     for p in projects
                 }
                 c1, c2, c3 = st.columns(3)
@@ -797,6 +809,10 @@ def render_hr_operations(
                         )
                     except Exception as exc:
                         st.error(str(exc))
+        elif not rev_matches:
+            st.warning("No matching employees found.")
+        else:
+            st.warning("No projects available yet. Create a project first.")
 
 
 def main() -> None:
