@@ -16,7 +16,7 @@ import src.models as _src_models
 from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
 from src.models import VALID_PROJECT_STATUSES
 
-_APP_CODE_VER = "2026-12-13-v8"
+_APP_CODE_VER = "2026-12-13-v9"
 
 
 st.set_page_config(
@@ -89,13 +89,15 @@ def style_dark_chart(chart: alt.Chart) -> Any:
 
 @st.cache_resource
 def get_managers(
-    _code_ver: str = _APP_CODE_VER,
+    code_ver: str = _APP_CODE_VER,
 ) -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
     """Instantiate DAL managers backed by the Singleton DatabaseConnection.
 
-    Reloads src.models and src.managers once per code version so Streamlit Cloud
-    hot-reloads never keep stale Manager code cached across git pushes.
+    Uses a non-underscored `code_ver` cache key and reloads src.models and
+    src.managers once per version so Streamlit Cloud hot-reloads never keep
+    stale Manager code cached across git pushes.
     """
+    _ = code_ver
     importlib.reload(_src_models)
     importlib.reload(_src_managers)
     st.cache_data.clear()
@@ -155,7 +157,13 @@ def _cached_projects(_proj_mgr: ProjectManager) -> list[dict[str, Any]]:
 
 @st.cache_data(ttl=120)
 def _cached_emp_assignments(_proj_mgr: ProjectManager, employee_id: int) -> dict[int, int]:
-    return _proj_mgr.get_employee_assignments(employee_id)
+    if hasattr(_proj_mgr, "get_employee_assignments"):
+        return _proj_mgr.get_employee_assignments(employee_id)
+    rows = _proj_mgr.fetch_all(
+        "SELECT project_id, allocation_pct FROM hr_oltp.assignments WHERE employee_id = %s",
+        (int(employee_id),),
+    )
+    return {int(r["project_id"]): int(r["allocation_pct"]) for r in rows}
 
 
 @st.cache_data(ttl=120)
