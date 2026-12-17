@@ -127,9 +127,10 @@ automatically by Streamlit.
 2. Open the application URL.
 3. Sign in with:
    - Admin: `admin` / `admin123`
+   - HR Operations: `hr` / `hr123`
    - Viewer: `analyst` / `analyst123`
 4. Confirm that the HR Analytics Dashboard loads.
-5. Sign in as Admin and confirm that Employee & HR Operations is available.
+5. Sign in as Admin or HR Operations and confirm that Employee & HR Operations is available.
 6. Sign in as Viewer and confirm that write actions are hidden and read-only access is shown.
 
 The built-in credentials are demo access for this project. They are not suitable for real

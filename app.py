@@ -63,9 +63,11 @@ OVERTIME_PALETTE = ["#38BDF8", "#F87171"]
 STATUS_PALETTE = ["#38BDF8", "#34D399", "#F87171", "#A78BFA"]
 
 ADMIN_ROLE = "Admin / HR Lead"
+HR_ROLE = "HR Operations"
 VIEWER_ROLE = "Viewer / Analyst"
 DEMO_ACCOUNTS = {
     "admin": {"password": "admin123", "role": ADMIN_ROLE, "display_name": "HR Administrator"},
+    "hr": {"password": "hr123", "role": HR_ROLE, "display_name": "HR Operations User"},
     "analyst": {"password": "analyst123", "role": VIEWER_ROLE, "display_name": "Data Analyst"},
 }
 
@@ -81,7 +83,7 @@ def _init_auth_state() -> None:
 def _can_manage_hr() -> bool:
     return (
         st.session_state.get("auth_authenticated", False)
-        and st.session_state.get("auth_role") == ADMIN_ROLE
+        and st.session_state.get("auth_role") in {ADMIN_ROLE, HR_ROLE}
     )
 
 
@@ -107,7 +109,7 @@ def render_login_gate() -> None:
     """Render a compact dark-themed login experience and demo sign-in options."""
     st.markdown(
         '<h1 class="login-title">Enterprise HR Analytics</h1>'
-        '<p class="login-subtitle">Sign in to access the employee data warehouse</p>',
+        '<p class="login-subtitle">Sign in to access the HR analytics and operations workspace</p>',
         unsafe_allow_html=True,
     )
 
@@ -117,10 +119,10 @@ def render_login_gate() -> None:
             st.subheader("Welcome back")
 
             with st.form("login_form", clear_on_submit=False):
-                username = st.text_input("Username", placeholder="admin or analyst")
+                username = st.text_input("Username", placeholder="admin, hr, or analyst")
                 password = st.text_input("Password", type="password", placeholder="Enter your password")
-                submitted = st.form_submit_button("Sign in", use_container_width=True)
-            st.caption("Demo credentials: `admin / admin123` or `analyst / analyst123`")
+                submitted = st.form_submit_button("Sign in", width="stretch")
+            st.caption("Demo credentials: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
 
             if submitted:
                 if _sign_in(username, password):
@@ -130,11 +132,14 @@ def render_login_gate() -> None:
 
             st.divider()
             st.caption("Quick demo sign-in")
-            admin_col, analyst_col = st.columns(2)
-            if admin_col.button("Admin / HR Lead", use_container_width=True):
+            admin_col, hr_col, analyst_col = st.columns(3)
+            if admin_col.button("Admin / HR Lead", width="stretch"):
                 _sign_in("admin", "admin123")
                 st.rerun()
-            if analyst_col.button("Viewer / Analyst", use_container_width=True):
+            if hr_col.button("HR Operations", width="stretch"):
+                _sign_in("hr", "hr123")
+                st.rerun()
+            if analyst_col.button("Viewer / Analyst", width="stretch"):
                 _sign_in("analyst", "analyst123")
                 st.rerun()
 
@@ -291,7 +296,7 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
     role = st.session_state.get("auth_role", "")
     display_name = st.session_state.get("auth_display_name", "")
     st.sidebar.caption(f"{display_name}  |  {role}")
-    if st.sidebar.button("Logout", use_container_width=True):
+    if st.sidebar.button("Logout", width="stretch"):
         _sign_out()
         st.rerun()
 
@@ -388,9 +393,9 @@ def render_analytics_dashboard(
             )
             .properties(height=320)
         )
-        st.altair_chart(yoy_chart, theme=None, use_container_width=True)
+        st.altair_chart(yoy_chart, theme=None, width="stretch")
         with st.expander("View YoY Trend Table (CTE + LAG)"):
-            st.dataframe(yoy_df.drop(columns=["year_str"]), use_container_width=True, hide_index=True)
+            st.dataframe(yoy_df.drop(columns=["year_str"]), width="stretch", hide_index=True)
     else:
         st.info("No review trend data available.")
 
@@ -422,8 +427,8 @@ def render_analytics_dashboard(
             )
             .properties(height=340)
         )
-        st.altair_chart(top_chart, theme=None, use_container_width=True)
-        st.dataframe(top_df, use_container_width=True, hide_index=True)
+        st.altair_chart(top_chart, theme=None, width="stretch")
+        st.dataframe(top_df, width="stretch", hide_index=True)
     else:
         st.info("No top-performer records found.")
 
@@ -458,8 +463,8 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(attr_chart, theme=None, use_container_width=True)
-            st.dataframe(attr_df, use_container_width=True, hide_index=True)
+            st.altair_chart(attr_chart, theme=None, width="stretch")
+            st.dataframe(attr_df, width="stretch", hide_index=True)
 
     with col_right:
         st.subheader("3b. Project Bottleneck Analysis")
@@ -498,8 +503,8 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(proj_chart, theme=None, use_container_width=True)
-            st.dataframe(proj_df, use_container_width=True, hide_index=True)
+            st.altair_chart(proj_chart, theme=None, width="stretch")
+            st.dataframe(proj_df, width="stretch", hide_index=True)
 
 
 def render_hr_operations(
@@ -507,7 +512,7 @@ def render_hr_operations(
 ) -> None:
     """Render employee and HR operations forms."""
     if not _can_manage_hr():
-        st.warning("Employee and HR write actions require the Admin / HR Lead role.")
+        st.warning("Employee and HR write actions require the Admin / HR Lead or HR Operations role.")
         return
 
     st.header("Employee & HR Operations")
@@ -694,9 +699,9 @@ def render_hr_operations(
                         ),
                         subset=["version_status"],
                     )
-                    st.dataframe(styled_scd, use_container_width=True, hide_index=True)
+                    st.dataframe(styled_scd, width="stretch", hide_index=True)
                 else:
-                    st.dataframe(scd_df, use_container_width=True, hide_index=True)
+                    st.dataframe(scd_df, width="stretch", hide_index=True)
 
     # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
     elif active_tab == tab_options[1]:
