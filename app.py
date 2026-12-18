@@ -1130,9 +1130,14 @@ def render_hr_operations(
                 if st.form_submit_button("Submit Review"):
                     try:
                         selected_pid = proj_map[sel_proj]
-                        selected_pcode = next(
-                            (p["project_code"] for p in projects if p["project_id"] == selected_pid),
-                            str(selected_pid),
+                        selected_proj = next(
+                            (p for p in projects if p["project_id"] == selected_pid),
+                            None,
+                        )
+                        selected_pcode = (
+                            str(selected_proj["project_code"])
+                            if selected_proj is not None
+                            else str(selected_pid)
                         )
                         if int(target_rev_emp.get("attrition_flag") or 0) == 1:
                             raise ValueError(
@@ -1151,6 +1156,11 @@ def render_hr_operations(
                         if rev_hire is not None and rev_dt < rev_hire:
                             raise ValueError(
                                 f"Review date ({rev_dt}) cannot be earlier than hire date ({rev_hire})."
+                            )
+                        proj_start = selected_proj.get("start_date") if selected_proj else None
+                        if proj_start is not None and rev_dt < proj_start:
+                            raise ValueError(
+                                f"Review date ({rev_dt}) cannot be earlier than project start date ({proj_start})."
                             )
                         rev = _src_models.Review(
                             employee_id=target_rev_emp_id,

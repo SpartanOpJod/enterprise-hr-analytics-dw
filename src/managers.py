@@ -463,13 +463,9 @@ class ReviewManager(DatabaseConnection):
                     e.hire_date,
                     e.attrition_flag,
                     p.project_code,
-                    (
-                        SELECT a.allocation_pct
-                        FROM hr_oltp.assignments a
-                        WHERE a.employee_id = %s
-                          AND a.project_id = %s
-                        LIMIT 1
-                    ) AS assigned_alloc,
+                    p.start_date AS project_start_date,
+                    a.allocation_pct AS assigned_alloc,
+                    a.assigned_date AS assigned_date,
                     (
                         SELECT COUNT(*)
                         FROM hr_oltp.performance_reviews pr
@@ -479,11 +475,12 @@ class ReviewManager(DatabaseConnection):
                     ) AS dup_count
                 FROM hr_oltp.employees e
                 LEFT JOIN hr_oltp.projects p ON p.project_id = %s
+                LEFT JOIN hr_oltp.assignments a
+                    ON a.employee_id = e.employee_id
+                   AND a.project_id = p.project_id
                 WHERE e.employee_id = %s
                 """,
                 (
-                    int(review.employee_id),
-                    int(review.project_id),
                     int(review.employee_id),
                     int(review.project_id),
                     review.review_date,
@@ -508,6 +505,16 @@ class ReviewManager(DatabaseConnection):
             if hire_dt is not None and review.review_date < hire_dt:
                 raise ValueError(
                     f"Review date ({review.review_date}) cannot be earlier than hire date ({hire_dt})."
+                )
+            proj_start_dt = check["project_start_date"]
+            if proj_start_dt is not None and review.review_date < proj_start_dt:
+                raise ValueError(
+                    f"Review date ({review.review_date}) cannot be earlier than project start date ({proj_start_dt})."
+                )
+            assigned_dt = check["assigned_date"]
+            if assigned_dt is not None and review.review_date < assigned_dt:
+                raise ValueError(
+                    f"Review date ({review.review_date}) cannot be earlier than project assigned date ({assigned_dt})."
                 )
             if int(check["dup_count"] or 0) > 0:
                 raise ValueError(
