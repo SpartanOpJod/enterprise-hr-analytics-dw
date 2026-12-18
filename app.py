@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 import importlib
+import inspect
 import re
 from typing import Any
 
@@ -16,7 +17,12 @@ import src.models as _src_models
 from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
 from src.models import VALID_PROJECT_STATUSES
 
-_APP_CODE_VER = "2026-12-13-v9"
+_APP_CODE_VER = "2026-12-18-v10"
+_STRETCH_KW: dict[str, Any] = (
+    {"width": "stretch"}
+    if "width" in inspect.signature(st.form_submit_button).parameters
+    else {"use_container_width": True}
+)
 
 
 st.set_page_config(
@@ -87,10 +93,54 @@ def _can_manage_hr() -> bool:
     )
 
 
+def _is_admin() -> bool:
+    return (
+        st.session_state.get("auth_authenticated", False)
+        and st.session_state.get("auth_role") == ADMIN_ROLE
+    )
+
+
+def _allowed_hr_tabs() -> list[str]:
+    """Return HR operation workflows permitted for the signed-in role."""
+    if _is_admin():
+        return [
+            "Update Employee",
+            "Onboard Employee",
+            "Projects & Assignments",
+            "Submit Performance Review",
+        ]
+    if _can_manage_hr():
+        return [
+            "Onboard Employee",
+            "Projects & Assignments",
+            "Submit Performance Review",
+        ]
+    return []
+
+
+def _clear_transient_ui_state() -> None:
+    """Clear per-session form, tab, and status keys when switching accounts."""
+    for key in (
+        "hr_ops_tab",
+        "scd2_flash_msg",
+        "scd2_info_msg",
+        "onboard_flash_msg",
+        "onboard_form_ver",
+        "project_flash_msg",
+        "project_form_ver",
+        "rev_emp_search",
+        "assign_emp_search",
+        "show_tech_history_ids",
+        "_dw_ready",
+    ):
+        st.session_state.pop(key, None)
+
+
 def _sign_in(username: str, password: str) -> bool:
     account = DEMO_ACCOUNTS.get(username.strip().lower())
     if account is None or password != account["password"]:
         return False
+    _clear_transient_ui_state()
     st.session_state["auth_authenticated"] = True
     st.session_state["auth_username"] = username.strip().lower()
     st.session_state["auth_role"] = account["role"]
@@ -99,6 +149,7 @@ def _sign_in(username: str, password: str) -> bool:
 
 
 def _sign_out() -> None:
+    _clear_transient_ui_state()
     st.session_state["auth_authenticated"] = False
     st.session_state["auth_username"] = ""
     st.session_state["auth_role"] = ""
@@ -121,7 +172,7 @@ def render_login_gate() -> None:
             with st.form("login_form", clear_on_submit=False):
                 username = st.text_input("Username", placeholder="admin, hr, or analyst")
                 password = st.text_input("Password", type="password", placeholder="Enter your password")
-                submitted = st.form_submit_button("Sign in", width="stretch")
+                submitted = st.form_submit_button("Sign in", **_STRETCH_KW)
             st.caption("Demo credentials: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
 
             if submitted:
@@ -133,13 +184,13 @@ def render_login_gate() -> None:
             st.divider()
             st.caption("Quick demo sign-in")
             admin_col, hr_col, analyst_col = st.columns(3)
-            if admin_col.button("Admin / HR Lead", width="stretch"):
+            if admin_col.button("Admin / HR Lead", **_STRETCH_KW):
                 _sign_in("admin", "admin123")
                 st.rerun()
-            if hr_col.button("HR Operations", width="stretch"):
+            if hr_col.button("HR Operations", **_STRETCH_KW):
                 _sign_in("hr", "hr123")
                 st.rerun()
-            if analyst_col.button("Viewer / Analyst", width="stretch"):
+            if analyst_col.button("Viewer / Analyst", **_STRETCH_KW):
                 _sign_in("analyst", "analyst123")
                 st.rerun()
 
@@ -271,9 +322,9 @@ def _cached_next_project_code(_proj_mgr: ProjectManager) -> str:
 
 
 def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
-    """Verify MySQL connectivity and presence of hr_dw tables."""
+    """Verify database connectivity and readiness."""
     if st.session_state.get("_dw_ready"):
-        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+        return True, "System Status: Connected"
     try:
         row = db.fetch_one(
             """
@@ -283,20 +334,22 @@ def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
             """
         )
         if not row or int(row["cnt"]) == 0:
-            return False, "Schemas not initialized yet. Run `python data/synthesizer.py` first."
+            return False, "Workspace data is not initialized yet. Please contact an administrator."
         st.session_state["_dw_ready"] = True
-        return True, "Connected to MySQL (hr_oltp & hr_dw)"
+        return True, "System Status: Connected"
     except Exception as exc:
-        return False, str(exc)
+        if _is_admin():
+            return False, str(exc)
+        return False, "Service temporarily unavailable. Please contact an administrator."
 
 
 def render_connection_sidebar(db: DatabaseConnection) -> bool:
-    """Render compact sidebar navigation and MySQL connection status."""
+    """Render compact sidebar navigation, session user badge, and Admin DB settings."""
     st.sidebar.title("HR Analytics")
     role = st.session_state.get("auth_role", "")
     display_name = st.session_state.get("auth_display_name", "")
     st.sidebar.caption(f"{display_name}  |  {role}")
-    if st.sidebar.button("Logout", width="stretch"):
+    if st.sidebar.button("Logout", **_STRETCH_KW):
         _sign_out()
         st.rerun()
 
@@ -308,28 +361,29 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
     else:
         st.sidebar.error(status_msg)
 
-    cfg = DatabaseConnection._load_config()
-    with st.sidebar.expander("MySQL Connection Settings", expanded=not is_ready):
-        host = st.text_input("Host", value=str(cfg.get("host", "localhost")), max_chars=120)
-        port = st.number_input(
-            "Port", min_value=1, max_value=65535, value=int(cfg.get("port", 3306)), step=1
-        )
-        user = st.text_input("User", value=str(cfg.get("user", "root")), max_chars=64)
-        password = st.text_input("Password", type="password", value="", max_chars=128)
-        if st.button("Reconnect MySQL"):
-            if not host.strip() or not user.strip():
-                st.sidebar.error("Host and User are required.")
-            elif not re.match(r"^[A-Za-z0-9.\-:]+$", host.strip()):
-                st.sidebar.error(
-                    "Invalid Host format. Enter a valid hostname or IP address without spaces."
-                )
-            else:
-                st.session_state.pop("_dw_ready", None)
-                st.cache_data.clear()
-                DatabaseConnection.configure(
-                    host=host.strip(), port=int(port), user=user.strip(), password=password
-                )
-                st.rerun()
+    if _is_admin():
+        cfg = DatabaseConnection._load_config()
+        with st.sidebar.expander("Database Connection Settings", expanded=not is_ready):
+            host = st.text_input("Host", value=str(cfg.get("host", "localhost")), max_chars=120)
+            port = st.number_input(
+                "Port", min_value=1, max_value=65535, value=int(cfg.get("port", 3306)), step=1
+            )
+            user = st.text_input("User", value=str(cfg.get("user", "root")), max_chars=64)
+            password = st.text_input("Password", type="password", value="", max_chars=128)
+            if st.button("Reconnect Database"):
+                if not host.strip() or not user.strip():
+                    st.sidebar.error("Host and User are required.")
+                elif not re.match(r"^[A-Za-z0-9.\-:]+$", host.strip()):
+                    st.sidebar.error(
+                        "Invalid Host format. Enter a valid hostname or IP address without spaces."
+                    )
+                else:
+                    st.session_state.pop("_dw_ready", None)
+                    st.cache_data.clear()
+                    DatabaseConnection.configure(
+                        host=host.strip(), port=int(port), user=user.strip(), password=password
+                    )
+                    st.rerun()
 
     return is_ready
 
@@ -351,14 +405,15 @@ def render_analytics_dashboard(
     kpis, yoy_df, attr_df, proj_df = _cached_dept_analytics(analytics_mgr, selected_dept)
     top_df = _cached_top_performers(analytics_mgr, selected_dept, top_n)
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Current Employees", f"{kpis['total_employees']:,}")
-    k2.metric("Fact Reviews Analyzed", f"{kpis['total_reviews']:,}")
+    k1.metric("Total Employees", f"{kpis['total_employees']:,}")
+    k2.metric("Performance Reviews", f"{kpis['total_reviews']:,}")
     k3.metric("Avg Performance Score", f"{kpis['avg_performance_score']:.2f} / 5.00")
     k4.metric("Resignation Rate", f"{kpis['attrition_rate']:.2f}%")
 
+    active_emp_count = kpis.get("active_employees", kpis["total_employees"])
     st.caption(
-        f"Employee change history tracked: "
-        f"{kpis['scd_historical_versions']:,} | "
+        f"Active workforce: {active_emp_count:,} | "
+        f"Employee change history tracked: {kpis['scd_historical_versions']:,} | "
         f"Avg Monthly Income: ${kpis['avg_monthly_income']:,.2f}"
     )
 
@@ -393,16 +448,16 @@ def render_analytics_dashboard(
             )
             .properties(height=320)
         )
-        st.altair_chart(yoy_chart, theme=None, width="stretch")
-        with st.expander("View YoY Trend Table (CTE + LAG)"):
-            st.dataframe(yoy_df.drop(columns=["year_str"]), width="stretch", hide_index=True)
+        st.altair_chart(yoy_chart, theme=None, **_STRETCH_KW)
+        with st.expander("View Year-over-Year Performance Data"):
+            st.dataframe(yoy_df.drop(columns=["year_str"]), **_STRETCH_KW, hide_index=True)
     else:
         st.info("No review trend data available.")
 
     st.divider()
 
-    # 2. Top-Performing Employees by Department (DENSE_RANK)
-    st.subheader("2. Top-Performing Employees by Department (SQL DENSE_RANK)")
+    # 2. Top-Performing Employees by Department
+    st.subheader("2. Top-Performing Employees by Department")
     if not top_df.empty:
         top_chart = style_dark_chart(
             alt.Chart(top_df)
@@ -427,8 +482,8 @@ def render_analytics_dashboard(
             )
             .properties(height=340)
         )
-        st.altair_chart(top_chart, theme=None, width="stretch")
-        st.dataframe(top_df, width="stretch", hide_index=True)
+        st.altair_chart(top_chart, theme=None, **_STRETCH_KW)
+        st.dataframe(top_df, **_STRETCH_KW, hide_index=True)
     else:
         st.info("No top-performer records found.")
 
@@ -463,8 +518,8 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(attr_chart, theme=None, width="stretch")
-            st.dataframe(attr_df, width="stretch", hide_index=True)
+            st.altair_chart(attr_chart, theme=None, **_STRETCH_KW)
+            st.dataframe(attr_df, **_STRETCH_KW, hide_index=True)
 
     with col_right:
         st.subheader("3b. Project Bottleneck Analysis")
@@ -503,8 +558,8 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(proj_chart, theme=None, width="stretch")
-            st.dataframe(proj_df, width="stretch", hide_index=True)
+            st.altair_chart(proj_chart, theme=None, **_STRETCH_KW)
+            st.dataframe(proj_df, **_STRETCH_KW, hide_index=True)
 
 
 def render_hr_operations(
@@ -516,18 +571,21 @@ def render_hr_operations(
         return
 
     st.header("Employee & HR Operations")
+    if not _is_admin():
+        st.caption(
+            "HR Operations access: employee onboarding, project assignments, and performance reviews. "
+            "Employee profile, salary, and status updates require Admin / HR Lead access."
+        )
 
     depts = _cached_departments(emp_mgr)
     dept_name_to_id = {d["department_name"]: d["department_id"] for d in depts}
     dept_names = list(dept_name_to_id.keys())
     roles = _cached_job_roles(emp_mgr)
 
-    tab_options = [
-        "Update Employee",
-        "Onboard Employee",
-        "Projects & Assignments",
-        "Submit Performance Review",
-    ]
+    tab_options = _allowed_hr_tabs()
+    if st.session_state.get("hr_ops_tab") not in tab_options:
+        st.session_state["hr_ops_tab"] = tab_options[0]
+
     # Use stateful horizontal radio instead of st.tabs so st.rerun() preserves the active tab
     # and Streamlit only queries data for the currently selected workflow.
     active_tab = _as_str(
@@ -542,8 +600,8 @@ def render_hr_operations(
     )
     st.divider()
 
-    # Tab 1: Update employee attributes -> runs sp_update_employee_scd2 and shows Dim_Employee timeline
-    if active_tab == tab_options[0]:
+    # Tab 1: Update employee attributes (Admin / HR Lead only)
+    if active_tab == "Update Employee" and _is_admin():
         st.subheader("Update Department, Role, or Salary")
         st.caption(
             "Important changes are saved as a new employee record while keeping the earlier record "
@@ -597,6 +655,16 @@ def render_hr_operations(
         if selected_emp_id is not None:
             emp_row = emp_mgr.get_employee_by_id(selected_emp_id)
             if emp_row:
+                if int(emp_row["attrition_flag"]) == 1:
+                    emp_full_name = (
+                        emp_row.get("full_name")
+                        or f"{emp_row.get('first_name', '')} {emp_row.get('last_name', '')}".strip()
+                    )
+                    st.warning(
+                        f"{emp_row['emp_code']} ({emp_full_name}) is currently Resigned. "
+                        "Salary, role, department, and overtime updates are blocked unless "
+                        "Employment Status is changed back to 'Active'."
+                    )
                 with st.form("scd2_update_form"):
                     c1, c2, c3 = st.columns(3)
                     cur_dept_idx = (
@@ -651,6 +719,12 @@ def render_hr_operations(
                             )
                             overtime_changed = str(emp_row["overtime"]) != str(new_overtime)
 
+                            if int(emp_row["attrition_flag"]) == 1 and target_attrition == 1:
+                                raise ValueError(
+                                    f"Cannot update profile or salary for resigned employee ({emp_row['emp_code']}). "
+                                    "Change Employment Status to 'Active' first if rehiring."
+                                )
+
                             if not scd_changed and not overtime_changed:
                                 st.info(
                                     f"No changes detected for {emp_row['emp_code']} — record not modified "
@@ -668,8 +742,14 @@ def render_hr_operations(
                                 )
                                 st.cache_data.clear()
                                 if scd_changed:
+                                    resigned_note = (
+                                        " Active project assignments were released."
+                                        if int(emp_row["attrition_flag"]) == 0 and target_attrition == 1
+                                        else ""
+                                    )
                                     st.session_state["scd2_flash_msg"] = (
                                         f"Updated {emp_row['emp_code']} and saved the change in employee history."
+                                        f"{resigned_note}"
                                     )
                                 else:
                                     st.session_state["scd2_info_msg"] = (
@@ -685,26 +765,60 @@ def render_hr_operations(
                 if info_msg := st.session_state.pop("scd2_info_msg", None):
                     st.info(info_msg)
 
-                st.markdown("**Employee Change History**")
+                hist_hdr_col, hist_toggle_col = st.columns([3, 1])
+                hist_hdr_col.markdown("**Employee Change History**")
+                show_tech_ids = hist_toggle_col.checkbox(
+                    "Show technical record IDs", value=False, key="show_tech_history_ids"
+                )
                 scd_df = emp_mgr.get_scd2_history(selected_emp_id)
                 if not scd_df.empty:
-                    scd_df["version_status"] = scd_df["is_current"].map(
+                    scd_df["Record Status"] = scd_df["is_current"].map(
                         {1: "CURRENT", 0: "PREVIOUS"}
                     )
-                    styled_scd = scd_df.style.map(
+                    scd_df["Employment Status"] = scd_df["attrition_flag"].map(
+                        {0: "Active", 1: "Resigned"}
+                    )
+                    display_df = scd_df.rename(
+                        columns={
+                            "emp_code": "Employee Code",
+                            "full_name": "Employee Name",
+                            "department_name": "Department",
+                            "job_role": "Job Role",
+                            "job_level": "Job Level",
+                            "monthly_income": "Monthly Income ($)",
+                            "start_date": "Effective From",
+                            "end_date": "Effective To",
+                        }
+                    )
+                    cols_to_show = [
+                        "Employee Code",
+                        "Employee Name",
+                        "Department",
+                        "Job Role",
+                        "Job Level",
+                        "Monthly Income ($)",
+                        "Employment Status",
+                        "Effective From",
+                        "Effective To",
+                        "Record Status",
+                    ]
+                    if show_tech_ids:
+                        cols_to_show = ["emp_sk", "emp_nk"] + cols_to_show
+                    display_df = display_df[cols_to_show]
+                    styled_scd = display_df.style.map(
                         lambda val: (
                             "color: #34D399; font-weight: 600;"
                             if val == "CURRENT"
                             else "color: #FBBF24;"
                         ),
-                        subset=["version_status"],
+                        subset=["Record Status"],
                     )
-                    st.dataframe(styled_scd, width="stretch", hide_index=True)
+                    st.dataframe(styled_scd, **_STRETCH_KW, hide_index=True)
                 else:
-                    st.dataframe(scd_df, width="stretch", hide_index=True)
+                    st.dataframe(scd_df, **_STRETCH_KW, hide_index=True)
 
-    # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
-    elif active_tab == tab_options[1]:
+    # Tab 2: Onboard new employee
+    elif active_tab == "Onboard Employee":
         st.subheader("Onboard New Employee")
         if flash_msg := st.session_state.pop("onboard_flash_msg", None):
             st.success(flash_msg)
@@ -794,8 +908,8 @@ def render_hr_operations(
                 except Exception as exc:
                     st.error(str(exc))
 
-    # Tab 3: Create projects (synced to Dim_Project) and manage OLTP allocations
-    elif active_tab == tab_options[2]:
+    # Tab 3: Create projects and manage employee allocations
+    elif active_tab == "Projects & Assignments":
         col_p1, col_p2 = st.columns(2)
 
         with col_p1:
@@ -938,8 +1052,8 @@ def render_hr_operations(
             else:
                 st.warning("No projects available yet. Create a project first.")
 
-    # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
-    elif active_tab == tab_options[3]:
+    # Tab 4: Submit performance review
+    elif active_tab == "Submit Performance Review":
         st.subheader("Submit Performance Review")
         rev_search = st.text_input(
             "Find Employee (Code/Name)",
@@ -964,7 +1078,12 @@ def render_hr_operations(
             target_rev_emp = rev_emp_by_id[target_rev_emp_id]
             assigned_map = _cached_emp_assignments(proj_mgr, target_rev_emp_id)
 
-            if not assigned_map:
+            if int(target_rev_emp.get("attrition_flag") or 0) == 1:
+                st.warning(
+                    f"{target_rev_emp['emp_code']} ({target_rev_emp['full_name']}) is Resigned. "
+                    "New performance reviews cannot be submitted for resigned employees."
+                )
+            elif not assigned_map:
                 st.info(
                     f"{target_rev_emp['emp_code']} has no project assignments yet. "
                     "Assign them in 'Projects & Assignments' before submitting a review."
@@ -988,7 +1107,12 @@ def render_hr_operations(
                 c1, c2 = st.columns(2)
                 sel_proj = _as_str(c1.selectbox("Project", list(proj_map.keys())))
                 rev_dt = _as_date(
-                    c2.date_input("Review Date", value=date.today(), min_value=date(2000, 1, 1))
+                    c2.date_input(
+                        "Review Date",
+                        value=date.today(),
+                        min_value=date(2000, 1, 1),
+                        max_value=date.today(),
+                    )
                 )
 
                 c4, c5, c6 = st.columns(3)
@@ -1018,6 +1142,10 @@ def render_hr_operations(
                             raise ValueError(
                                 f"Cannot submit review: {target_rev_emp['emp_code']} is not assigned to {selected_pcode}. "
                                 "Assign them in 'Projects & Assignments' first."
+                            )
+                        if rev_dt > date.today():
+                            raise ValueError(
+                                f"Review date ({rev_dt}) cannot be in the future."
                             )
                         rev_hire = target_rev_emp.get("hire_date")
                         if rev_hire is not None and rev_dt < rev_hire:
@@ -1067,10 +1195,15 @@ def main() -> None:
 
     if not is_ready:
         st.title("Enterprise Employee Analytics")
-        st.warning(
-            "Database is not ready yet. Ensure MySQL 8.0 is running on port 3306, configure `.env` "
-            "(or enter credentials in the sidebar), and run `python data/synthesizer.py` to populate the schemas."
-        )
+        if _is_admin():
+            st.warning(
+                "Database is not ready yet. Ensure MySQL 8.0 is running, configure `.env` "
+                "(or enter credentials in the sidebar), and initialize the database schemas."
+            )
+        else:
+            st.warning(
+                "The HR analytics workspace is temporarily unavailable. Please contact an administrator."
+            )
         return
 
     if page == "Analytics Dashboard":

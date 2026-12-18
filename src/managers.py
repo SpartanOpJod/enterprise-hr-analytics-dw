@@ -175,6 +175,19 @@ class EmployeeManager(DatabaseConnection):
         if int(new_attrition_flag) not in (0, 1):
             raise ValueError("Attrition flag must be 0 (Active) or 1 (Attrited).")
         try:
+            curr = self.fetch_one(
+                "SELECT emp_code, attrition_flag FROM hr_oltp.employees WHERE employee_id = %s",
+                (int(employee_id),),
+            )
+            if not curr:
+                raise ValueError(f"Employee ID {employee_id} does not exist.")
+            curr_attrition = int(curr["attrition_flag"] or 0)
+            if curr_attrition == 1 and int(new_attrition_flag) == 1:
+                raise ValueError(
+                    f"Cannot update profile or salary for resigned employee ({curr['emp_code']}). "
+                    "Set Employment Status to 'Active' first if rehiring."
+                )
+
             args = (
                 int(employee_id),
                 int(new_department_id),
@@ -185,6 +198,20 @@ class EmployeeManager(DatabaseConnection):
                 int(new_attrition_flag),
             )
             self.call_procedure("hr_dw.sp_update_employee_scd2", args)
+
+            if curr_attrition == 0 and int(new_attrition_flag) == 1:
+                self.execute_query(
+                    """
+                    DELETE a
+                    FROM hr_oltp.assignments a
+                    JOIN hr_oltp.projects p ON a.project_id = p.project_id
+                    WHERE a.employee_id = %s
+                      AND p.status IN ('Active', 'Delayed')
+                    """,
+                    (int(employee_id),),
+                )
+        except ValueError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Failed to execute SCD Type 2 update: {exc}") from exc
 
@@ -332,6 +359,7 @@ class ProjectManager(DatabaseConnection):
                         WHERE a.employee_id = %s
                           AND a.project_id <> %s
                           AND p.status IN ('Active', 'Delayed')
+                          AND (p.end_date IS NULL OR p.end_date >= %s)
                     ) AS other_active_alloc
                 """,
                 (
@@ -344,6 +372,7 @@ class ProjectManager(DatabaseConnection):
                     int(project_id),
                     int(employee_id),
                     int(project_id),
+                    date.today(),
                 ),
             )
             if not check or check["emp_code"] is None:
@@ -536,12 +565,13 @@ class AnalyticsManager(DatabaseConnection):
         try:
             dept_filter = department_name != "All"
             dept_clause = "AND department_name = %s" if dept_filter else ""
-            emp_params = (department_name,) * 4 if dept_filter else ()
+            emp_params = (department_name,) * 5 if dept_filter else ()
             # Combine current KPIs and historical SCD2 count into a single Dim_Employee scan
             emp_row = self.fetch_one(
                 f"""
                 SELECT
                     SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END) AS total_employees,
+                    SUM(CASE WHEN is_current = 1 AND attrition_flag = 0 {dept_clause} THEN 1 ELSE 0 END) AS active_employees,
                     ROUND(
                         100.0 * SUM(CASE WHEN is_current = 1 {dept_clause} AND attrition_flag = 1 THEN 1 ELSE 0 END)
                         / NULLIF(SUM(CASE WHEN is_current = 1 {dept_clause} THEN 1 ELSE 0 END), 0),
@@ -578,6 +608,7 @@ class AnalyticsManager(DatabaseConnection):
 
             return {
                 "total_employees": int(emp_row["total_employees"] or 0) if emp_row else 0,
+                "active_employees": int(emp_row["active_employees"] or 0) if emp_row else 0,
                 "attrition_rate": float(emp_row["attrition_rate"] or 0.0) if emp_row else 0.0,
                 "avg_monthly_income": float(emp_row["avg_monthly_income"] or 0.0) if emp_row else 0.0,
                 "total_reviews": int(fact_row["total_reviews"] or 0) if fact_row else 0,

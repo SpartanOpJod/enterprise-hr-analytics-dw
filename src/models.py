@@ -141,7 +141,11 @@ class Review:
     review_id: int | None = None
 
     def validate(self) -> None:
-        """Validate performance scores, rating bounds, and reviewer notes."""
+        """Validate review date, performance scores, rating bounds, and reviewer notes."""
+        if self.review_date > date.today():
+            raise ValueError(
+                f"Review date ({self.review_date}) cannot be in the future."
+            )
         if not (1.0 <= float(self.performance_score) <= 5.0):
             raise ValueError("Performance score must be between 1.0 and 5.0.")
         if not (1 <= int(self.job_satisfaction) <= 4):
