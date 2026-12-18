@@ -1,4 +1,4 @@
-"""Streamlit UI for HR Operations (OLTP + SCD Type 2) and Executive Analytics (OLAP)."""
+"""Streamlit UI for HR operations and executive employee analytics."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ _APP_CODE_VER = "2026-12-13-v9"
 
 
 st.set_page_config(
-    page_title="Employee Analytics & Data Warehouse",
+    page_title="Employee HR Analytics",
     page_icon="📊",
     layout="wide",
 )
@@ -40,6 +40,19 @@ st.markdown(
     [data-testid="stMetricValue"] {
         color: #F8FAFC !important;
     }
+    [data-testid="stSidebar"] {
+        background-color: #161B22;
+    }
+    .login-title {
+        color: #F8FAFC;
+        text-align: center;
+        margin-bottom: 0.15rem;
+    }
+    .login-subtitle {
+        color: #94A3B8;
+        text-align: center;
+        margin-bottom: 1.25rem;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -48,6 +61,87 @@ st.markdown(
 DEPT_PALETTE = ["#38BDF8", "#34D399", "#F59E0B"]
 OVERTIME_PALETTE = ["#38BDF8", "#F87171"]
 STATUS_PALETTE = ["#38BDF8", "#34D399", "#F87171", "#A78BFA"]
+
+ADMIN_ROLE = "Admin / HR Lead"
+HR_ROLE = "HR Operations"
+VIEWER_ROLE = "Viewer / Analyst"
+DEMO_ACCOUNTS = {
+    "admin": {"password": "admin123", "role": ADMIN_ROLE, "display_name": "HR Administrator"},
+    "hr": {"password": "hr123", "role": HR_ROLE, "display_name": "HR Operations User"},
+    "analyst": {"password": "analyst123", "role": VIEWER_ROLE, "display_name": "Data Analyst"},
+}
+
+
+def _init_auth_state() -> None:
+    """Initialize lightweight authentication state in Streamlit session state only."""
+    st.session_state.setdefault("auth_authenticated", False)
+    st.session_state.setdefault("auth_username", "")
+    st.session_state.setdefault("auth_role", "")
+    st.session_state.setdefault("auth_display_name", "")
+
+
+def _can_manage_hr() -> bool:
+    return (
+        st.session_state.get("auth_authenticated", False)
+        and st.session_state.get("auth_role") in {ADMIN_ROLE, HR_ROLE}
+    )
+
+
+def _sign_in(username: str, password: str) -> bool:
+    account = DEMO_ACCOUNTS.get(username.strip().lower())
+    if account is None or password != account["password"]:
+        return False
+    st.session_state["auth_authenticated"] = True
+    st.session_state["auth_username"] = username.strip().lower()
+    st.session_state["auth_role"] = account["role"]
+    st.session_state["auth_display_name"] = account["display_name"]
+    return True
+
+
+def _sign_out() -> None:
+    st.session_state["auth_authenticated"] = False
+    st.session_state["auth_username"] = ""
+    st.session_state["auth_role"] = ""
+    st.session_state["auth_display_name"] = ""
+
+
+def render_login_gate() -> None:
+    """Render a compact dark-themed login experience and demo sign-in options."""
+    st.markdown(
+        '<h1 class="login-title">Enterprise HR Analytics</h1>'
+        '<p class="login-subtitle">Sign in to access the HR analytics and operations workspace</p>',
+        unsafe_allow_html=True,
+    )
+
+    left, center, right = st.columns([1, 1.25, 1])
+    with center:
+        with st.container(border=True):
+            st.subheader("Welcome back")
+
+            with st.form("login_form", clear_on_submit=False):
+                username = st.text_input("Username", placeholder="admin, hr, or analyst")
+                password = st.text_input("Password", type="password", placeholder="Enter your password")
+                submitted = st.form_submit_button("Sign in", width="stretch")
+            st.caption("Demo credentials: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
+
+            if submitted:
+                if _sign_in(username, password):
+                    st.rerun()
+                else:
+                    st.error("Invalid demo username or password.")
+
+            st.divider()
+            st.caption("Quick demo sign-in")
+            admin_col, hr_col, analyst_col = st.columns(3)
+            if admin_col.button("Admin / HR Lead", width="stretch"):
+                _sign_in("admin", "admin123")
+                st.rerun()
+            if hr_col.button("HR Operations", width="stretch"):
+                _sign_in("hr", "hr123")
+                st.rerun()
+            if analyst_col.button("Viewer / Analyst", width="stretch"):
+                _sign_in("analyst", "analyst123")
+                st.rerun()
 
 
 def _as_str(value: str | None, default: str = "") -> str:
@@ -198,7 +292,15 @@ def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
 
 def render_connection_sidebar(db: DatabaseConnection) -> bool:
     """Render compact sidebar navigation and MySQL connection status."""
-    st.sidebar.title("HR Data Warehouse")
+    st.sidebar.title("HR Analytics")
+    role = st.session_state.get("auth_role", "")
+    display_name = st.session_state.get("auth_display_name", "")
+    st.sidebar.caption(f"{display_name}  |  {role}")
+    if st.sidebar.button("Logout", width="stretch"):
+        _sign_out()
+        st.rerun()
+
+    st.sidebar.divider()
     is_ready, status_msg = check_dw_ready(db)
 
     if is_ready:
@@ -235,8 +337,8 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
 def render_analytics_dashboard(
     emp_mgr: EmployeeManager, analytics_mgr: AnalyticsManager
 ) -> None:
-    """Render OLAP Star Schema executive dashboards."""
-    st.header("Executive Analytics Dashboard (OLAP Star Schema)")
+    """Render the executive HR analytics dashboard."""
+    st.header("HR Analytics Dashboard")
 
     depts = ["All"] + [d["department_name"] for d in _cached_departments(emp_mgr)]
     col_f1, col_f2 = st.columns([1, 3])
@@ -252,10 +354,10 @@ def render_analytics_dashboard(
     k1.metric("Current Employees", f"{kpis['total_employees']:,}")
     k2.metric("Fact Reviews Analyzed", f"{kpis['total_reviews']:,}")
     k3.metric("Avg Performance Score", f"{kpis['avg_performance_score']:.2f} / 5.00")
-    k4.metric("Attrition Rate", f"{kpis['attrition_rate']:.2f}%")
+    k4.metric("Resignation Rate", f"{kpis['attrition_rate']:.2f}%")
 
     st.caption(
-        f"SCD Type 2 Historical Versions Tracked in Dim_Employee: "
+        f"Employee change history tracked: "
         f"{kpis['scd_historical_versions']:,} | "
         f"Avg Monthly Income: ${kpis['avg_monthly_income']:,.2f}"
     )
@@ -291,9 +393,9 @@ def render_analytics_dashboard(
             )
             .properties(height=320)
         )
-        st.altair_chart(yoy_chart, theme=None, use_container_width=True)
+        st.altair_chart(yoy_chart, theme=None, width="stretch")
         with st.expander("View YoY Trend Table (CTE + LAG)"):
-            st.dataframe(yoy_df.drop(columns=["year_str"]), use_container_width=True, hide_index=True)
+            st.dataframe(yoy_df.drop(columns=["year_str"]), width="stretch", hide_index=True)
     else:
         st.info("No review trend data available.")
 
@@ -325,25 +427,25 @@ def render_analytics_dashboard(
             )
             .properties(height=340)
         )
-        st.altair_chart(top_chart, theme=None, use_container_width=True)
-        st.dataframe(top_df, use_container_width=True, hide_index=True)
+        st.altair_chart(top_chart, theme=None, width="stretch")
+        st.dataframe(top_df, width="stretch", hide_index=True)
     else:
         st.info("No top-performer records found.")
 
     st.divider()
 
-    # 3. Attrition Risk & Project Bottleneck Analysis
+    # 3. Resignation Risk & Project Bottleneck Analysis
     col_left, col_right = st.columns(2)
 
     with col_left:
-        st.subheader("3a. Attrition Risk Analysis")
+        st.subheader("3a. Resignation Risk")
         if not attr_df.empty:
             attr_chart = style_dark_chart(
                 alt.Chart(attr_df)
                 .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
                 .encode(
                     x=alt.X("department_name:N", title="Department", axis=alt.Axis(labelAngle=-15)),
-                    y=alt.Y("attrition_rate_pct:Q", title="Attrition Rate (%)"),
+                    y=alt.Y("attrition_rate_pct:Q", title="Resignation Rate (%)"),
                     color=alt.Color(
                         "overtime:N",
                         title="Overtime",
@@ -361,8 +463,8 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(attr_chart, theme=None, use_container_width=True)
-            st.dataframe(attr_df, use_container_width=True, hide_index=True)
+            st.altair_chart(attr_chart, theme=None, width="stretch")
+            st.dataframe(attr_df, width="stretch", hide_index=True)
 
     with col_right:
         st.subheader("3b. Project Bottleneck Analysis")
@@ -401,15 +503,19 @@ def render_analytics_dashboard(
                 )
                 .properties(height=310)
             )
-            st.altair_chart(proj_chart, theme=None, use_container_width=True)
-            st.dataframe(proj_df, use_container_width=True, hide_index=True)
+            st.altair_chart(proj_chart, theme=None, width="stretch")
+            st.dataframe(proj_df, width="stretch", hide_index=True)
 
 
 def render_hr_operations(
     emp_mgr: EmployeeManager, proj_mgr: ProjectManager, rev_mgr: ReviewManager
 ) -> None:
-    """Render OLTP forms and SCD Type 2 management."""
-    st.header("HR Operations & SCD Type 2 Management")
+    """Render employee and HR operations forms."""
+    if not _can_manage_hr():
+        st.warning("Employee and HR write actions require the Admin / HR Lead or HR Operations role.")
+        return
+
+    st.header("Employee & HR Operations")
 
     depts = _cached_departments(emp_mgr)
     dept_name_to_id = {d["department_name"]: d["department_id"] for d in depts}
@@ -417,7 +523,7 @@ def render_hr_operations(
     roles = _cached_job_roles(emp_mgr)
 
     tab_options = [
-        "Update Employee (SCD Type 2)",
+        "Update Employee",
         "Onboard Employee",
         "Projects & Assignments",
         "Submit Performance Review",
@@ -438,10 +544,10 @@ def render_hr_operations(
 
     # Tab 1: Update employee attributes -> runs sp_update_employee_scd2 and shows Dim_Employee timeline
     if active_tab == tab_options[0]:
-        st.subheader("Update Department / Role / Salary (Triggers SCD Type 2)")
+        st.subheader("Update Department, Role, or Salary")
         st.caption(
-            "Updating Department, Job Role, Job Level, Salary, or Attrition expires the current "
-            "Dim_Employee row (is_current = 0) and inserts a new active version (is_current = 1)."
+            "Important changes are saved as a new employee record while keeping the earlier record "
+            "available in the change history."
         )
 
         col_s1, col_s2 = st.columns([2, 1])
@@ -452,7 +558,7 @@ def render_hr_operations(
                 max_chars=80,
             )
         with col_s2:
-            show_hist_only = st.checkbox("Show sample employees with SCD2 history", value=True)
+            show_hist_only = st.checkbox("Show employees with previous updates", value=True)
 
         # Query only top 25 matches on demand so we never load all 26,000 rows into a dropdown
         selected_emp_id: int | None = None
@@ -471,11 +577,11 @@ def render_hr_operations(
             hist_list = _cached_employees_with_history(emp_mgr, limit=30)
             if hist_list:
                 emp_options = {
-                    f"{h['emp_code']} - {h['full_name']} ({h['version_count']} SCD2 versions)": h["employee_id"]
+                    f"{h['emp_code']} - {h['full_name']} ({h['version_count']} recorded updates)": h["employee_id"]
                     for h in hist_list
                 }
                 chosen_label = _as_str(
-                    st.selectbox("Employees with Existing SCD Type 2 History", list(emp_options.keys()))
+                    st.selectbox("Employees with Previous Updates", list(emp_options.keys()))
                 )
                 selected_emp_id = emp_options[chosen_label]
         else:
@@ -524,18 +630,18 @@ def render_hr_operations(
                     )
                     new_attrition = _as_str(
                         c6.selectbox(
-                            "Attrition Status",
-                            ["Active (0)", "Attrited (1)"],
+                            "Employment Status",
+                            ["Active", "Resigned"],
                             index=int(emp_row["attrition_flag"]),
                         ),
-                        "Active (0)",
+                        "Active",
                     )
 
-                    submitted = st.form_submit_button("Save Update (Trigger SCD Type 2)")
+                    submitted = st.form_submit_button("Save Employee Update")
                     if submitted:
                         try:
                             target_dept_id = dept_name_to_id[new_dept_name]
-                            target_attrition = 1 if "1" in new_attrition else 0
+                            target_attrition = 1 if new_attrition == "Resigned" else 0
                             scd_changed = (
                                 int(emp_row["department_id"]) != int(target_dept_id)
                                 or str(emp_row["job_role"]) != str(new_role)
@@ -548,7 +654,7 @@ def render_hr_operations(
                             if not scd_changed and not overtime_changed:
                                 st.info(
                                     f"No changes detected for {emp_row['emp_code']} — record not modified "
-                                    "(existing SCD Type 2 version kept)."
+                                    "(previous update history kept unchanged)."
                                 )
                             else:
                                 emp_mgr.update_employee_scd2(
@@ -563,12 +669,12 @@ def render_hr_operations(
                                 st.cache_data.clear()
                                 if scd_changed:
                                     st.session_state["scd2_flash_msg"] = (
-                                        f"Updated {emp_row['emp_code']} in OLTP and recorded SCD Type 2 version in Dim_Employee."
+                                        f"Updated {emp_row['emp_code']} and saved the change in employee history."
                                     )
                                 else:
                                     st.session_state["scd2_info_msg"] = (
                                         f"Updated Overtime for {emp_row['emp_code']} in place "
-                                        "(no tracked SCD Type 2 attribute changed; same surrogate key kept)."
+                                        "(no employee change-history record was needed)."
                                     )
                                 st.rerun()
                         except Exception as exc:
@@ -579,23 +685,23 @@ def render_hr_operations(
                 if info_msg := st.session_state.pop("scd2_info_msg", None):
                     st.info(info_msg)
 
-                st.markdown("**SCD Type 2 Version Timeline (`hr_dw.Dim_Employee`)**")
+                st.markdown("**Employee Change History**")
                 scd_df = emp_mgr.get_scd2_history(selected_emp_id)
                 if not scd_df.empty:
                     scd_df["version_status"] = scd_df["is_current"].map(
-                        {1: "ACTIVE (Current)", 0: "EXPIRED (Historical)"}
+                        {1: "CURRENT", 0: "PREVIOUS"}
                     )
                     styled_scd = scd_df.style.map(
                         lambda val: (
                             "color: #34D399; font-weight: 600;"
-                            if val == "ACTIVE (Current)"
+                            if val == "CURRENT"
                             else "color: #FBBF24;"
                         ),
                         subset=["version_status"],
                     )
-                    st.dataframe(styled_scd, use_container_width=True, hide_index=True)
+                    st.dataframe(styled_scd, width="stretch", hide_index=True)
                 else:
-                    st.dataframe(scd_df, use_container_width=True, hide_index=True)
+                    st.dataframe(scd_df, width="stretch", hide_index=True)
 
     # Tab 2: Onboard new employee -> inserts into OLTP and opens Version 1 in Dim_Employee
     elif active_tab == tab_options[1]:
@@ -682,7 +788,7 @@ def render_hr_operations(
                     st.cache_data.clear()
                     st.session_state["onboard_form_ver"] = onboard_ver + 1
                     st.session_state["onboard_flash_msg"] = (
-                        f"Onboarded {emp.full_name} ({emp.emp_code}, ID={new_id}) to OLTP & Dim_Employee!"
+                        f"Onboarded {emp.full_name} ({emp.emp_code}, employee record ID={new_id})."
                     )
                     st.rerun()
                 except Exception as exc:
@@ -739,7 +845,7 @@ def render_hr_operations(
                         st.cache_data.clear()
                         st.session_state["project_form_ver"] = proj_ver + 1
                         st.session_state["project_flash_msg"] = (
-                            f"Created project {proj.project_name} (ID={pid}) & synced Dim_Project."
+                            f"Created project {proj.project_name} (project ID={pid})."
                         )
                         st.rerun()
                     except Exception as exc:
@@ -824,7 +930,7 @@ def render_hr_operations(
                                 assigned_date=assign_dt,
                             )
                             st.cache_data.clear()
-                            st.success("Project assignment saved in OLTP.")
+                            st.success("Project assignment saved.")
                         except Exception as exc:
                             st.error(str(exc))
             elif not emp_matches:
@@ -834,7 +940,7 @@ def render_hr_operations(
 
     # Tab 4: Submit review into OLTP and sync immediately to Fact_PerformanceReviews
     elif active_tab == tab_options[3]:
-        st.subheader("Submit Performance Review (OLTP -> Fact_PerformanceReviews)")
+        st.subheader("Submit Performance Review")
         rev_search = st.text_input(
             "Find Employee (Code/Name)",
             key="rev_emp_search",
@@ -930,7 +1036,7 @@ def render_hr_operations(
                         rid = rev_mgr.submit_review(rev)
                         st.cache_data.clear()
                         st.success(
-                            f"Review ID={rid} ({rev.performance_tier()}) saved to OLTP and synced to Fact_PerformanceReviews!"
+                            f"Review ID={rid} ({rev.performance_tier()}) saved and added to the analytics."
                         )
                     except Exception as exc:
                         st.error(str(exc))
@@ -941,16 +1047,26 @@ def render_hr_operations(
 
 
 def main() -> None:
+    _init_auth_state()
+    if not st.session_state.get("auth_authenticated", False):
+        render_login_gate()
+        st.stop()
+
     emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
     is_ready = render_connection_sidebar(emp_mgr)
 
-    page = st.sidebar.radio(
-        "Navigation",
-        ["Analytics Dashboard", "HR Operations & SCD Type 2"],
-    )
+    if _can_manage_hr():
+        page_options = ["Analytics Dashboard", "Employee & HR Operations"]
+    else:
+        page_options = ["Analytics Dashboard"]
+
+    page = st.sidebar.radio("Navigation", page_options)
+
+    if not _can_manage_hr():
+        st.sidebar.info("Read-only access: employee write actions are disabled.")
 
     if not is_ready:
-        st.title("Enterprise Employee Analytics & Data Warehouse")
+        st.title("Enterprise Employee Analytics")
         st.warning(
             "Database is not ready yet. Ensure MySQL 8.0 is running on port 3306, configure `.env` "
             "(or enter credentials in the sidebar), and run `python data/synthesizer.py` to populate the schemas."

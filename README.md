@@ -49,8 +49,90 @@ End-to-end HR Analytics & Data Warehousing application built with **Python (OOP)
    streamlit run app.py
    ```
 
-## Streamlit Community Cloud Deployment
+## Railway + Streamlit Community Cloud Deployment
 
-1. Push the repository to GitHub (via feature branches merged into `main`).
-2. Load schemas and data into a hosted MySQL 8.0 instance (e.g., Railway) using `python data/synthesizer.py`.
-3. Create a new app on [share.streamlit.io](https://share.streamlit.io) pointing to `main` and `app.py`, and add the `[mysql]` block from `.streamlit/secrets.toml.example` under **App Settings -> Secrets**.
+### 1. Create the Railway MySQL database
+
+1. Sign in to [Railway](https://railway.app/) and create a new project.
+2. Add the **MySQL** service.
+3. Open the MySQL service and find the connection details.
+4. Use the **public TCP** host and port for a local setup or external application. The
+   public host and port are usually different from the private/internal values.
+5. Record:
+   - `MYSQL_HOST`
+   - `MYSQL_PORT`
+   - `MYSQL_USER`
+   - `MYSQL_PASSWORD`
+
+Railway may show the database values as a single `MYSQL_URL`. This project uses the
+individual MySQL fields shown in `.env.example` instead.
+
+### 2. Initialize and populate Railway MySQL
+
+From the local project directory, copy `.env.example` to `.env` and replace the values
+with the Railway public connection details:
+
+```dotenv
+MYSQL_HOST=public-host-from-railway
+MYSQL_PORT=12345
+MYSQL_USER=root
+MYSQL_PASSWORD=your_railway_mysql_password
+MYSQL_OLTP_DB=hr_oltp
+MYSQL_DW_DB=hr_dw
+MYSQL_STAGING_DB=hr_staging
+```
+
+Then run:
+
+```bash
+python -m pip install -r requirements.txt
+python data/synthesizer.py
+```
+
+The synthesizer creates the staging, HR operations, and analytics schemas and loads the
+sample data. It can take several minutes. If Railway rejects the external connection,
+verify that the public TCP port is enabled and that the host/port belong to the public
+connection section rather than the private Railway network values.
+
+The database can also be initialized from a machine that has MySQL access by running the
+same synthesizer; a Railway shell is optional.
+
+### 3. Deploy the Streamlit app
+
+1. Push the repository to GitHub.
+2. Open [Streamlit Community Cloud](https://share.streamlit.io/) and sign in with GitHub.
+3. Select **Create app**.
+4. Choose the forked repository and `main` branch.
+5. Set the main file path to `app.py`.
+6. Before deploying, open **App settings -> Secrets** and add this TOML:
+
+```toml
+[mysql]
+host = "public-host-from-railway"
+port = 12345
+user = "root"
+password = "your_railway_mysql_password"
+oltp_database = "hr_oltp"
+dw_database = "hr_dw"
+staging_database = "hr_staging"
+```
+
+Use the exact Railway public values. Do not copy `.env` or real credentials into GitHub.
+The repository includes `.streamlit/secrets.toml.example` as a template; it is not used
+automatically by Streamlit.
+
+### 4. Verify the deployment
+
+1. Deploy or reboot the Streamlit app.
+2. Open the application URL.
+3. Sign in with:
+   - Admin: `admin` / `admin123`
+   - HR Operations: `hr` / `hr123`
+   - Viewer: `analyst` / `analyst123`
+4. Confirm that the HR Analytics Dashboard loads.
+5. Sign in as Admin or HR Operations and confirm that Employee & HR Operations is available.
+6. Sign in as Viewer and confirm that write actions are hidden and read-only access is shown.
+
+The built-in credentials are demo access for this project. They are not suitable for real
+production security. Before using real employee data, replace this demo authentication
+with an authenticated identity provider or another production-grade RBAC system.
