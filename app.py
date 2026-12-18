@@ -14,10 +14,16 @@ import streamlit as st
 from src.db_manager import DatabaseConnection
 import src.managers as _src_managers
 import src.models as _src_models
-from src.managers import AnalyticsManager, EmployeeManager, ProjectManager, ReviewManager
-from src.models import VALID_PROJECT_STATUSES
+from src.managers import (
+    AnalyticsManager,
+    AuthManager,
+    EmployeeManager,
+    ProjectManager,
+    ReviewManager,
+)
+from src.models import ADMIN_ROLE, HR_ROLE, VALID_PROJECT_STATUSES, VIEWER_ROLE, UserSession
 
-_APP_CODE_VER = "2026-12-18-v10"
+_APP_CODE_VER = "2026-12-18-v11"
 _STRETCH_KW: dict[str, Any] = (
     {"width": "stretch"}
     if "width" in inspect.signature(st.form_submit_button).parameters
@@ -68,54 +74,50 @@ DEPT_PALETTE = ["#38BDF8", "#34D399", "#F59E0B"]
 OVERTIME_PALETTE = ["#38BDF8", "#F87171"]
 STATUS_PALETTE = ["#38BDF8", "#34D399", "#F87171", "#A78BFA"]
 
-ADMIN_ROLE = "Admin / HR Lead"
-HR_ROLE = "HR Operations"
-VIEWER_ROLE = "Viewer / Analyst"
-DEMO_ACCOUNTS = {
-    "admin": {"password": "admin123", "role": ADMIN_ROLE, "display_name": "HR Administrator"},
-    "hr": {"password": "hr123", "role": HR_ROLE, "display_name": "HR Operations User"},
-    "analyst": {"password": "analyst123", "role": VIEWER_ROLE, "display_name": "Data Analyst"},
-}
-
-
 def _init_auth_state() -> None:
-    """Initialize lightweight authentication state in Streamlit session state only."""
+    """Initialize authentication state in Streamlit session state."""
     st.session_state.setdefault("auth_authenticated", False)
+    st.session_state.setdefault("auth_user", None)
     st.session_state.setdefault("auth_username", "")
     st.session_state.setdefault("auth_role", "")
     st.session_state.setdefault("auth_display_name", "")
 
 
+def _current_user() -> UserSession | None:
+    """Return the signed-in UserSession if authenticated, else None."""
+    user = st.session_state.get("auth_user")
+    if st.session_state.get("auth_authenticated", False) and user is not None:
+        return user
+    return None
+
+
 def _can_manage_hr() -> bool:
-    return (
-        st.session_state.get("auth_authenticated", False)
-        and st.session_state.get("auth_role") in {ADMIN_ROLE, HR_ROLE}
-    )
+    user = _current_user()
+    if user is None:
+        return False
+    return user.can("onboard_employee") or user.can("manage_projects") or user.can("submit_review")
 
 
 def _is_admin() -> bool:
-    return (
-        st.session_state.get("auth_authenticated", False)
-        and st.session_state.get("auth_role") == ADMIN_ROLE
-    )
+    user = _current_user()
+    return bool(user is not None and user.can("manage_db"))
 
 
 def _allowed_hr_tabs() -> list[str]:
     """Return HR operation workflows permitted for the signed-in role."""
-    if _is_admin():
-        return [
-            "Update Employee",
-            "Onboard Employee",
-            "Projects & Assignments",
-            "Submit Performance Review",
-        ]
-    if _can_manage_hr():
-        return [
-            "Onboard Employee",
-            "Projects & Assignments",
-            "Submit Performance Review",
-        ]
-    return []
+    user = _current_user()
+    if user is None:
+        return []
+    tabs: list[str] = []
+    if user.can("update_employee"):
+        tabs.append("Update Employee")
+    if user.can("onboard_employee"):
+        tabs.append("Onboard Employee")
+    if user.can("manage_projects"):
+        tabs.append("Projects & Assignments")
+    if user.can("submit_review"):
+        tabs.append("Submit Performance Review")
+    return tabs
 
 
 def _clear_transient_ui_state() -> None:
@@ -136,28 +138,33 @@ def _clear_transient_ui_state() -> None:
         st.session_state.pop(key, None)
 
 
-def _sign_in(username: str, password: str) -> bool:
-    account = DEMO_ACCOUNTS.get(username.strip().lower())
-    if account is None or password != account["password"]:
-        return False
+def _sign_in(auth_mgr: AuthManager, username: str, password: str) -> tuple[bool, str]:
+    try:
+        session = auth_mgr.authenticate(username, password)
+    except ValueError as exc:
+        return False, str(exc)
+    except Exception:
+        return False, "Authentication service temporarily unavailable. Please verify database connection."
     _clear_transient_ui_state()
     st.session_state["auth_authenticated"] = True
-    st.session_state["auth_username"] = username.strip().lower()
-    st.session_state["auth_role"] = account["role"]
-    st.session_state["auth_display_name"] = account["display_name"]
-    return True
+    st.session_state["auth_user"] = session
+    st.session_state["auth_username"] = session.username
+    st.session_state["auth_role"] = session.role_name
+    st.session_state["auth_display_name"] = session.display_name
+    return True, ""
 
 
 def _sign_out() -> None:
     _clear_transient_ui_state()
     st.session_state["auth_authenticated"] = False
+    st.session_state["auth_user"] = None
     st.session_state["auth_username"] = ""
     st.session_state["auth_role"] = ""
     st.session_state["auth_display_name"] = ""
 
 
-def render_login_gate() -> None:
-    """Render a compact dark-themed login experience and demo sign-in options."""
+def render_login_gate(auth_mgr: AuthManager) -> None:
+    """Render a compact dark-themed login experience backed by AuthManager."""
     st.markdown(
         '<h1 class="login-title">Enterprise HR Analytics</h1>'
         '<p class="login-subtitle">Sign in to access the HR analytics and operations workspace</p>',
@@ -173,26 +180,33 @@ def render_login_gate() -> None:
                 username = st.text_input("Username", placeholder="admin, hr, or analyst")
                 password = st.text_input("Password", type="password", placeholder="Enter your password")
                 submitted = st.form_submit_button("Sign in", **_STRETCH_KW)
-            st.caption("Demo credentials: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
+            st.caption("Demo accounts: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
 
             if submitted:
-                if _sign_in(username, password):
+                ok, err_msg = _sign_in(auth_mgr, username, password)
+                if ok:
                     st.rerun()
                 else:
-                    st.error("Invalid demo username or password.")
+                    st.error(err_msg)
 
             st.divider()
             st.caption("Quick demo sign-in")
             admin_col, hr_col, analyst_col = st.columns(3)
+            demo_err = ""
             if admin_col.button("Admin / HR Lead", **_STRETCH_KW):
-                _sign_in("admin", "admin123")
-                st.rerun()
+                ok, demo_err = _sign_in(auth_mgr, "admin", "admin123")
+                if ok:
+                    st.rerun()
             if hr_col.button("HR Operations", **_STRETCH_KW):
-                _sign_in("hr", "hr123")
-                st.rerun()
+                ok, demo_err = _sign_in(auth_mgr, "hr", "hr123")
+                if ok:
+                    st.rerun()
             if analyst_col.button("Viewer / Analyst", **_STRETCH_KW):
-                _sign_in("analyst", "analyst123")
-                st.rerun()
+                ok, demo_err = _sign_in(auth_mgr, "analyst", "analyst123")
+                if ok:
+                    st.rerun()
+            if demo_err:
+                st.error(demo_err)
 
 
 def _as_str(value: str | None, default: str = "") -> str:
@@ -235,7 +249,7 @@ def style_dark_chart(chart: alt.Chart) -> Any:
 @st.cache_resource
 def get_managers(
     code_ver: str = _APP_CODE_VER,
-) -> tuple[EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
+) -> tuple[AuthManager, EmployeeManager, ProjectManager, ReviewManager, AnalyticsManager]:
     """Instantiate DAL managers backed by the Singleton DatabaseConnection.
 
     Uses a non-underscored `code_ver` cache key and reloads src.models and
@@ -247,6 +261,7 @@ def get_managers(
     importlib.reload(_src_managers)
     st.cache_data.clear()
     return (
+        _src_managers.AuthManager(),
         _src_managers.EmployeeManager(),
         _src_managers.ProjectManager(),
         _src_managers.ReviewManager(),
@@ -739,6 +754,7 @@ def render_hr_operations(
                                     new_monthly_income=float(new_income),
                                     new_overtime=new_overtime,
                                     new_attrition_flag=target_attrition,
+                                    actor=_current_user(),
                                 )
                                 st.cache_data.clear()
                                 if scd_changed:
@@ -898,7 +914,7 @@ def render_hr_operations(
                         monthly_income=float(income_val),
                         overtime=ot_val,
                     )
-                    new_id = emp_mgr.onboard_employee(emp)
+                    new_id = emp_mgr.onboard_employee(emp, actor=_current_user())
                     st.cache_data.clear()
                     st.session_state["onboard_form_ver"] = onboard_ver + 1
                     st.session_state["onboard_flash_msg"] = (
@@ -955,7 +971,7 @@ def render_hr_operations(
                             end_date=p_end,
                             status=p_status,
                         )
-                        pid = proj_mgr.create_project(proj)
+                        pid = proj_mgr.create_project(proj, actor=_current_user())
                         st.cache_data.clear()
                         st.session_state["project_form_ver"] = proj_ver + 1
                         st.session_state["project_flash_msg"] = (
@@ -1042,6 +1058,7 @@ def render_hr_operations(
                                 role_on_project=role_on_proj,
                                 allocation_pct=int(alloc),
                                 assigned_date=assign_dt,
+                                actor=_current_user(),
                             )
                             st.cache_data.clear()
                             st.success("Project assignment saved.")
@@ -1171,7 +1188,7 @@ def render_hr_operations(
                             work_life_balance=int(wlb),
                             reviewer_notes=notes,
                         )
-                        rid = rev_mgr.submit_review(rev)
+                        rid = rev_mgr.submit_review(rev, actor=_current_user())
                         st.cache_data.clear()
                         st.success(
                             f"Review ID={rid} ({rev.performance_tier()}) saved and added to the analytics."
@@ -1186,11 +1203,11 @@ def render_hr_operations(
 
 def main() -> None:
     _init_auth_state()
+    auth_mgr, emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
     if not st.session_state.get("auth_authenticated", False):
-        render_login_gate()
+        render_login_gate(auth_mgr)
         st.stop()
 
-    emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
     is_ready = render_connection_sidebar(emp_mgr)
 
     if _can_manage_hr():

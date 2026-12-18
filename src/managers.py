@@ -7,13 +7,160 @@ same Singleton pool, query helpers, and try-except transaction handling.
 from __future__ import annotations
 
 from datetime import date
+import hashlib
+import hmac
 import re
+import secrets
 from typing import Any
 
 import pandas as pd
 
 from src.db_manager import DatabaseConnection
-from src.models import Employee, Project, Review
+from src.models import ADMIN_ROLE, HR_ROLE, VIEWER_ROLE, Employee, Project, Review, UserSession
+
+
+def _require_permission(actor: UserSession | None, permission: str) -> None:
+    """Enforce role-based permissions whenever an authenticated session is provided."""
+    if actor is not None and not actor.can(permission):
+        raise PermissionError(
+            f"Access denied: role '{actor.role_name}' does not have permission '{permission}'."
+        )
+
+
+class AuthManager(DatabaseConnection):
+    """Handles lightweight DB-backed RBAC authentication and salted password hashing."""
+
+    _rbac_ready: bool = False
+    _DEFAULT_USERS: tuple[tuple[str, str, str, str], ...] = (
+        ("admin", "admin123", "HR Administrator", ADMIN_ROLE),
+        ("hr", "hr123", "HR Operations User", HR_ROLE),
+        ("analyst", "analyst123", "Data Analyst", VIEWER_ROLE),
+    )
+
+    @staticmethod
+    def hash_password(password: str, salt_hex: str | None = None) -> str:
+        """Hash password using PBKDF2-HMAC-SHA256 with a per-user random salt."""
+        salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+        return f"pbkdf2_sha256$120000${salt.hex()}${digest.hex()}"
+
+    @staticmethod
+    def verify_password(password: str, stored_hash: str) -> bool:
+        """Verify plaintext password against stored PBKDF2-HMAC-SHA256 digest."""
+        try:
+            algo, iter_str, salt_hex, expected_hex = stored_hash.split("$", 3)
+            if algo != "pbkdf2_sha256":
+                return False
+            digest = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iter_str)
+            )
+            return hmac.compare_digest(digest.hex(), expected_hex)
+        except Exception:
+            return False
+
+    def ensure_rbac_tables(self) -> None:
+        """Create hr_oltp.roles / app_users and seed default accounts if missing."""
+        if AuthManager._rbac_ready:
+            return
+        with self._lock:
+            if AuthManager._rbac_ready:
+                return
+            self.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS hr_oltp.roles (
+                    role_id INT AUTO_INCREMENT PRIMARY KEY,
+                    role_name VARCHAR(40) NOT NULL UNIQUE,
+                    description VARCHAR(255) NOT NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            self.execute_query(
+                """
+                CREATE TABLE IF NOT EXISTS hr_oltp.app_users (
+                    user_id INT AUTO_INCREMENT PRIMARY KEY,
+                    username VARCHAR(50) NOT NULL UNIQUE,
+                    display_name VARCHAR(100) NOT NULL,
+                    password_hash VARCHAR(255) NOT NULL,
+                    role_id INT NOT NULL,
+                    is_active TINYINT(1) NOT NULL DEFAULT 1,
+                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_login_at DATETIME NULL,
+                    CONSTRAINT fk_app_users_role
+                        FOREIGN KEY (role_id) REFERENCES hr_oltp.roles(role_id)
+                        ON UPDATE CASCADE ON DELETE RESTRICT
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                """
+            )
+            role_rows = [
+                (
+                    ADMIN_ROLE,
+                    "Full access to analytics, employee profile updates, onboarding, projects, reviews, and DB settings",
+                ),
+                (
+                    HR_ROLE,
+                    "Access to analytics, employee onboarding, project assignments, and performance reviews",
+                ),
+                (
+                    VIEWER_ROLE,
+                    "Read-only access to the executive HR analytics dashboard",
+                ),
+            ]
+            for r_name, r_desc in role_rows:
+                self.execute_query(
+                    "INSERT IGNORE INTO hr_oltp.roles (role_name, description) VALUES (%s, %s)",
+                    (r_name, r_desc),
+                )
+            for uname, raw_pw, dname, r_name in self._DEFAULT_USERS:
+                self.execute_query(
+                    """
+                    INSERT IGNORE INTO hr_oltp.app_users (username, display_name, password_hash, role_id)
+                    SELECT %s, %s, %s, role_id
+                    FROM hr_oltp.roles
+                    WHERE role_name = %s
+                    """,
+                    (uname, dname, self.hash_password(raw_pw), r_name),
+                )
+            AuthManager._rbac_ready = True
+
+    def authenticate(self, username: str, password: str) -> UserSession:
+        """Validate credentials against hr_oltp.app_users and return UserSession."""
+        clean_user = username.strip().lower()
+        if not clean_user or not password:
+            raise ValueError("Username and password are required.")
+        self.ensure_rbac_tables()
+        row = self.fetch_one(
+            """
+            SELECT
+                u.user_id,
+                u.username,
+                u.display_name,
+                u.password_hash,
+                u.is_active,
+                r.role_name
+            FROM hr_oltp.app_users u
+            JOIN hr_oltp.roles r ON u.role_id = r.role_id
+            WHERE LOWER(u.username) = %s
+            LIMIT 1
+            """,
+            (clean_user,),
+        )
+        if (
+            not row
+            or int(row["is_active"] or 0) != 1
+            or not self.verify_password(password, str(row["password_hash"]))
+        ):
+            raise ValueError("Invalid username or password.")
+
+        self.execute_query(
+            "UPDATE hr_oltp.app_users SET last_login_at = NOW() WHERE user_id = %s",
+            (int(row["user_id"]),),
+        )
+        return UserSession(
+            user_id=int(row["user_id"]),
+            username=str(row["username"]),
+            display_name=str(row["display_name"]),
+            role_name=str(row["role_name"]),
+        )
 
 
 class EmployeeManager(DatabaseConnection):
@@ -117,8 +264,9 @@ class EmployeeManager(DatabaseConnection):
         except Exception as exc:
             raise RuntimeError(f"Failed to fetch employee {employee_id}: {exc}") from exc
 
-    def onboard_employee(self, emp: Employee) -> int:
+    def onboard_employee(self, emp: Employee, actor: UserSession | None = None) -> int:
         """Onboard a new employee to OLTP and create initial SCD Type 2 row in DW."""
+        _require_permission(actor, "onboard_employee")
         emp.validate()
         try:
             args = (
@@ -163,8 +311,10 @@ class EmployeeManager(DatabaseConnection):
         new_monthly_income: float,
         new_overtime: str = "No",
         new_attrition_flag: int = 0,
+        actor: UserSession | None = None,
     ) -> None:
         """Update OLTP employee and trigger SCD Type 2 versioning in hr_dw.Dim_Employee."""
+        _require_permission(actor, "update_employee")
         # Business validation before hitting MySQL; the stored procedure handles the transaction
         if float(new_monthly_income) < 500 or float(new_monthly_income) > 1_000_000:
             raise ValueError("Monthly income must be between $500 and $1,000,000.")
@@ -210,7 +360,7 @@ class EmployeeManager(DatabaseConnection):
                     """,
                     (int(employee_id),),
                 )
-        except ValueError:
+        except (PermissionError, ValueError):
             raise
         except Exception as exc:
             raise RuntimeError(f"Failed to execute SCD Type 2 update: {exc}") from exc
@@ -294,8 +444,9 @@ class ProjectManager(DatabaseConnection):
         except Exception as exc:
             raise RuntimeError(f"Failed to generate project code: {exc}") from exc
 
-    def create_project(self, project: Project) -> int:
+    def create_project(self, project: Project, actor: UserSession | None = None) -> int:
         """Create a project in OLTP and sync Dim_Project in DW."""
+        _require_permission(actor, "manage_projects")
         project.validate()
         try:
             query = """
@@ -332,8 +483,10 @@ class ProjectManager(DatabaseConnection):
         role_on_project: str,
         allocation_pct: int,
         assigned_date: date,
+        actor: UserSession | None = None,
     ) -> None:
         """Assign or update an employee's project allocation in OLTP."""
+        _require_permission(actor, "manage_projects")
         if not re.match(r"^[A-Za-z][A-Za-z\s\-/&]{1,59}$", role_on_project.strip()):
             raise ValueError(
                 "Role on Project must be 2-60 characters and contain letters only (no numbers)."
@@ -452,8 +605,9 @@ class ProjectManager(DatabaseConnection):
 class ReviewManager(DatabaseConnection):
     """Handles OLTP performance review submission and DW fact sync."""
 
-    def submit_review(self, review: Review) -> int:
+    def submit_review(self, review: Review, actor: UserSession | None = None) -> int:
         """Insert a performance review into OLTP and sync to Fact_PerformanceReviews."""
+        _require_permission(actor, "submit_review")
         review.validate()
         try:
             check = self.fetch_one(
@@ -543,7 +697,7 @@ class ReviewManager(DatabaseConnection):
             self.call_procedure("hr_dw.sp_sync_oltp_to_dw")
             review.review_id = review_id
             return review_id
-        except ValueError:
+        except (PermissionError, ValueError):
             raise
         except Exception as exc:
             raise RuntimeError(f"Failed to submit performance review: {exc}") from exc

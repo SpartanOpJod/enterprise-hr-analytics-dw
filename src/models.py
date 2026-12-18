@@ -13,6 +13,46 @@ from datetime import date
 
 VALID_PROJECT_STATUSES = ("Active", "Completed", "Delayed", "On Hold")
 
+ADMIN_ROLE = "Admin / HR Lead"
+HR_ROLE = "HR Operations"
+VIEWER_ROLE = "Viewer / Analyst"
+
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    ADMIN_ROLE: frozenset(
+        {
+            "view_analytics",
+            "update_employee",
+            "onboard_employee",
+            "manage_projects",
+            "submit_review",
+            "manage_db",
+        }
+    ),
+    HR_ROLE: frozenset(
+        {
+            "view_analytics",
+            "onboard_employee",
+            "manage_projects",
+            "submit_review",
+        }
+    ),
+    VIEWER_ROLE: frozenset({"view_analytics"}),
+}
+
+
+@dataclass(frozen=True)
+class UserSession:
+    """Authenticated user identity and role-based permission helper."""
+
+    user_id: int
+    username: str
+    display_name: str
+    role_name: str
+
+    def can(self, permission: str) -> bool:
+        """Return True if the user's role grants the requested permission."""
+        return permission in ROLE_PERMISSIONS.get(self.role_name, frozenset())
+
 
 @dataclass
 class Employee:
