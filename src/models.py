@@ -26,6 +26,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "manage_projects",
             "submit_review",
             "manage_db",
+            "manage_users",
         }
     ),
     HR_ROLE: frozenset(

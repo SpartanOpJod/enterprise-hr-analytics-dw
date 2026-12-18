@@ -23,7 +23,7 @@ from src.managers import (
 )
 from src.models import ADMIN_ROLE, HR_ROLE, VALID_PROJECT_STATUSES, VIEWER_ROLE, UserSession
 
-_APP_CODE_VER = "2026-12-18-v11"
+_APP_CODE_VER = "2026-12-18-v12"
 _STRETCH_KW: dict[str, Any] = (
     {"width": "stretch"}
     if "width" in inspect.signature(st.form_submit_button).parameters
@@ -138,6 +138,16 @@ def _clear_transient_ui_state() -> None:
         st.session_state.pop(key, None)
 
 
+def _activate_session(session: UserSession) -> None:
+    """Persist an authenticated UserSession cleanly into Streamlit session state."""
+    _clear_transient_ui_state()
+    st.session_state["auth_authenticated"] = True
+    st.session_state["auth_user"] = session
+    st.session_state["auth_username"] = session.username
+    st.session_state["auth_role"] = session.role_name
+    st.session_state["auth_display_name"] = session.display_name
+
+
 def _sign_in(auth_mgr: AuthManager, username: str, password: str) -> tuple[bool, str]:
     try:
         session = auth_mgr.authenticate(username, password)
@@ -145,12 +155,26 @@ def _sign_in(auth_mgr: AuthManager, username: str, password: str) -> tuple[bool,
         return False, str(exc)
     except Exception:
         return False, "Authentication service temporarily unavailable. Please verify database connection."
-    _clear_transient_ui_state()
-    st.session_state["auth_authenticated"] = True
-    st.session_state["auth_user"] = session
-    st.session_state["auth_username"] = session.username
-    st.session_state["auth_role"] = session.role_name
-    st.session_state["auth_display_name"] = session.display_name
+    _activate_session(session)
+    return True, ""
+
+
+def _sign_up(
+    auth_mgr: AuthManager,
+    username: str,
+    display_name: str,
+    password: str,
+    confirm_password: str,
+) -> tuple[bool, str]:
+    if password != confirm_password:
+        return False, "Passwords do not match."
+    try:
+        session = auth_mgr.register_user(username, display_name, password)
+    except ValueError as exc:
+        return False, str(exc)
+    except Exception:
+        return False, "Account registration unavailable. Please verify database connection."
+    _activate_session(session)
     return True, ""
 
 
@@ -164,49 +188,86 @@ def _sign_out() -> None:
 
 
 def render_login_gate(auth_mgr: AuthManager) -> None:
-    """Render a compact dark-themed login experience backed by AuthManager."""
+    """Render compact Sign In & Sign Up tabs backed by AuthManager."""
     st.markdown(
         '<h1 class="login-title">Enterprise HR Analytics</h1>'
-        '<p class="login-subtitle">Sign in to access the HR analytics and operations workspace</p>',
+        '<p class="login-subtitle">Sign in or create a read-only viewer account to access the workspace</p>',
         unsafe_allow_html=True,
     )
 
-    left, center, right = st.columns([1, 1.25, 1])
+    left, center, right = st.columns([1, 1.3, 1])
     with center:
         with st.container(border=True):
-            st.subheader("Welcome back")
+            signin_tab, signup_tab = st.tabs(["Sign In", "Sign Up"])
 
-            with st.form("login_form", clear_on_submit=False):
-                username = st.text_input("Username", placeholder="admin, hr, or analyst")
-                password = st.text_input("Password", type="password", placeholder="Enter your password")
-                submitted = st.form_submit_button("Sign in", **_STRETCH_KW)
-            st.caption("Demo accounts: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
+            with signin_tab:
+                st.subheader("Welcome back")
+                with st.form("login_form", clear_on_submit=False):
+                    username = st.text_input("Username", placeholder="admin, hr, or analyst")
+                    password = st.text_input("Password", type="password", placeholder="Enter your password")
+                    submitted = st.form_submit_button("Sign in", **_STRETCH_KW)
+                st.caption("Demo accounts: `admin / admin123`, `hr / hr123`, or `analyst / analyst123`")
 
-            if submitted:
-                ok, err_msg = _sign_in(auth_mgr, username, password)
-                if ok:
-                    st.rerun()
-                else:
-                    st.error(err_msg)
+                if submitted:
+                    ok, err_msg = _sign_in(auth_mgr, username, password)
+                    if ok:
+                        st.rerun()
+                    else:
+                        st.error(err_msg)
 
-            st.divider()
-            st.caption("Quick demo sign-in")
-            admin_col, hr_col, analyst_col = st.columns(3)
-            demo_err = ""
-            if admin_col.button("Admin / HR Lead", **_STRETCH_KW):
-                ok, demo_err = _sign_in(auth_mgr, "admin", "admin123")
-                if ok:
-                    st.rerun()
-            if hr_col.button("HR Operations", **_STRETCH_KW):
-                ok, demo_err = _sign_in(auth_mgr, "hr", "hr123")
-                if ok:
-                    st.rerun()
-            if analyst_col.button("Viewer / Analyst", **_STRETCH_KW):
-                ok, demo_err = _sign_in(auth_mgr, "analyst", "analyst123")
-                if ok:
-                    st.rerun()
-            if demo_err:
-                st.error(demo_err)
+                st.divider()
+                st.caption("Quick demo sign-in")
+                admin_col, hr_col, analyst_col = st.columns(3)
+                demo_err = ""
+                if admin_col.button("Admin / HR Lead", **_STRETCH_KW):
+                    ok, demo_err = _sign_in(auth_mgr, "admin", "admin123")
+                    if ok:
+                        st.rerun()
+                if hr_col.button("HR Operations", **_STRETCH_KW):
+                    ok, demo_err = _sign_in(auth_mgr, "hr", "hr123")
+                    if ok:
+                        st.rerun()
+                if analyst_col.button("Viewer / Analyst", **_STRETCH_KW):
+                    ok, demo_err = _sign_in(auth_mgr, "analyst", "analyst123")
+                    if ok:
+                        st.rerun()
+                if demo_err:
+                    st.error(demo_err)
+
+            with signup_tab:
+                st.subheader("Create Account")
+                st.caption(
+                    "Self-registered accounts are assigned Viewer / Analyst (read-only) access. "
+                    "Contact an Admin / HR Lead for elevated permissions."
+                )
+                with st.form("signup_form", clear_on_submit=False):
+                    reg_name = st.text_input("Full Name", max_chars=60, placeholder="e.g. Priya Sharma")
+                    reg_user = st.text_input(
+                        "Username",
+                        max_chars=30,
+                        placeholder="e.g. priya.sharma",
+                        help="3-30 characters starting with a letter (letters, digits, '.', '_', '-').",
+                    )
+                    reg_pw = st.text_input(
+                        "Password",
+                        type="password",
+                        max_chars=128,
+                        placeholder="Minimum 6 characters",
+                    )
+                    reg_confirm = st.text_input(
+                        "Confirm Password",
+                        type="password",
+                        max_chars=128,
+                        placeholder="Re-enter your password",
+                    )
+                    reg_submitted = st.form_submit_button("Create Account", **_STRETCH_KW)
+
+                if reg_submitted:
+                    ok, reg_err = _sign_up(auth_mgr, reg_user, reg_name, reg_pw, reg_confirm)
+                    if ok:
+                        st.rerun()
+                    else:
+                        st.error(reg_err)
 
 
 def _as_str(value: str | None, default: str = "") -> str:
@@ -358,8 +419,8 @@ def check_dw_ready(db: DatabaseConnection) -> tuple[bool, str]:
         return False, "Service temporarily unavailable. Please contact an administrator."
 
 
-def render_connection_sidebar(db: DatabaseConnection) -> bool:
-    """Render compact sidebar navigation, session user badge, and Admin DB settings."""
+def render_connection_sidebar(db: DatabaseConnection, auth_mgr: AuthManager) -> bool:
+    """Render compact sidebar navigation, session user badge, and Admin settings."""
     st.sidebar.title("HR Analytics")
     role = st.session_state.get("auth_role", "")
     display_name = st.session_state.get("auth_display_name", "")
@@ -399,6 +460,67 @@ def render_connection_sidebar(db: DatabaseConnection) -> bool:
                         host=host.strip(), port=int(port), user=user.strip(), password=password
                     )
                     st.rerun()
+
+        current_user = _current_user()
+        if current_user is not None and current_user.can("manage_users") and is_ready:
+            with st.sidebar.expander("User Access Management", expanded=False):
+                with st.form("admin_create_user_form", clear_on_submit=True):
+                    st.caption("Create User")
+                    u_name = st.text_input("New Username", max_chars=30, placeholder="e.g. rohan.hr")
+                    u_disp = st.text_input("Full Name", max_chars=60, placeholder="e.g. Rohan Verma")
+                    u_pw = st.text_input("Password", type="password", max_chars=128)
+                    u_role = _as_str(
+                        st.selectbox("Role", [VIEWER_ROLE, HR_ROLE, ADMIN_ROLE]),
+                        VIEWER_ROLE,
+                    )
+                    if st.form_submit_button("Add User", **_STRETCH_KW):
+                        try:
+                            auth_mgr.create_user_by_admin(
+                                u_name, u_disp, u_pw, u_role, actor=current_user
+                            )
+                            st.success(f"Created user '{u_name.strip().lower()}' ({u_role}).")
+                        except Exception as exc:
+                            st.error(str(exc))
+
+                try:
+                    users = auth_mgr.list_users(actor=current_user)
+                except Exception as exc:
+                    users = []
+                    st.error(str(exc))
+
+                if users:
+                    user_map = {
+                        f"{u['username']} ({u['role_name']}, {'Active' if int(u['is_active']) == 1 else 'Disabled'})": u
+                        for u in users
+                    }
+                    sel_u_label = _as_str(st.selectbox("Manage Existing User", list(user_map.keys())))
+                    sel_u = user_map[sel_u_label]
+                    role_choices = [VIEWER_ROLE, HR_ROLE, ADMIN_ROLE]
+                    cur_r_idx = (
+                        role_choices.index(sel_u["role_name"])
+                        if sel_u["role_name"] in role_choices
+                        else 0
+                    )
+                    with st.form("admin_update_user_form"):
+                        upd_role = _as_str(
+                            st.selectbox("Assign Role", role_choices, index=cur_r_idx),
+                            VIEWER_ROLE,
+                        )
+                        upd_active = st.checkbox(
+                            "Account Active", value=bool(int(sel_u["is_active"]))
+                        )
+                        if st.form_submit_button("Update Access", **_STRETCH_KW):
+                            try:
+                                auth_mgr.update_user_access(
+                                    int(sel_u["user_id"]),
+                                    upd_role,
+                                    1 if upd_active else 0,
+                                    actor=current_user,
+                                )
+                                st.success(f"Updated access for '{sel_u['username']}'.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(str(exc))
 
     return is_ready
 
@@ -1208,7 +1330,7 @@ def main() -> None:
         render_login_gate(auth_mgr)
         st.stop()
 
-    is_ready = render_connection_sidebar(emp_mgr)
+    is_ready = render_connection_sidebar(emp_mgr, auth_mgr)
 
     if _can_manage_hr():
         page_options = ["Analytics Dashboard", "Employee & HR Operations"]

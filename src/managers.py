@@ -162,6 +162,125 @@ class AuthManager(DatabaseConnection):
             role_name=str(row["role_name"]),
         )
 
+    @staticmethod
+    def _validate_account_fields(username: str, display_name: str, password: str) -> tuple[str, str]:
+        """Validate username, display name, and password rules for account creation."""
+        clean_user = username.strip().lower()
+        clean_name = display_name.strip()
+        if not re.match(r"^[a-z][a-z0-9_.-]{2,29}$", clean_user):
+            raise ValueError(
+                "Username must be 3-30 characters, start with a letter, and contain only lowercase letters, digits, '.', '_', or '-'."
+            )
+        if not re.match(r"^[A-Za-z][A-Za-z\s'\-\.]{1,59}$", clean_name):
+            raise ValueError(
+                "Full Name must be 2-60 characters and contain letters only."
+            )
+        if not password or len(password) < 6 or len(password) > 128:
+            raise ValueError("Password must be between 6 and 128 characters.")
+        return clean_user, clean_name
+
+    def _create_user_row(self, username: str, display_name: str, password: str, role_name: str) -> int:
+        """Insert a new user into hr_oltp.app_users with PBKDF2 password hash."""
+        clean_user, clean_name = self._validate_account_fields(username, display_name, password)
+        if role_name not in (ADMIN_ROLE, HR_ROLE, VIEWER_ROLE):
+            raise ValueError(f"Invalid role '{role_name}'.")
+        self.ensure_rbac_tables()
+        existing = self.fetch_one(
+            "SELECT user_id FROM hr_oltp.app_users WHERE LOWER(username) = %s LIMIT 1",
+            (clean_user,),
+        )
+        if existing:
+            raise ValueError(f"Username '{clean_user}' is already taken.")
+        role_row = self.fetch_one(
+            "SELECT role_id FROM hr_oltp.roles WHERE role_name = %s LIMIT 1",
+            (role_name,),
+        )
+        if not role_row:
+            raise RuntimeError(f"Role '{role_name}' not found in hr_oltp.roles.")
+        try:
+            return self.insert_and_get_id(
+                """
+                INSERT INTO hr_oltp.app_users (username, display_name, password_hash, role_id, is_active)
+                VALUES (%s, %s, %s, %s, 1)
+                """,
+                (clean_user, clean_name, self.hash_password(password), int(role_row["role_id"])),
+            )
+        except Exception as exc:
+            if "1062" in str(exc) or "duplicate entry" in str(exc).lower():
+                raise ValueError(f"Username '{clean_user}' is already taken.") from exc
+            raise
+
+    def register_user(self, username: str, display_name: str, password: str) -> UserSession:
+        """Self-signup: always creates a read-only Viewer / Analyst account."""
+        new_id = self._create_user_row(username, display_name, password, VIEWER_ROLE)
+        clean_user = username.strip().lower()
+        return UserSession(
+            user_id=new_id,
+            username=clean_user,
+            display_name=display_name.strip(),
+            role_name=VIEWER_ROLE,
+        )
+
+    def list_users(self, actor: UserSession | None = None) -> list[dict[str, Any]]:
+        """List registered accounts without password hashes (Admin only)."""
+        _require_permission(actor, "manage_users")
+        self.ensure_rbac_tables()
+        return self.fetch_all(
+            """
+            SELECT
+                u.user_id,
+                u.username,
+                u.display_name,
+                r.role_name,
+                u.is_active,
+                u.last_login_at
+            FROM hr_oltp.app_users u
+            JOIN hr_oltp.roles r ON u.role_id = r.role_id
+            ORDER BY u.user_id ASC
+            """
+        )
+
+    def create_user_by_admin(
+        self,
+        username: str,
+        display_name: str,
+        password: str,
+        role_name: str,
+        actor: UserSession | None = None,
+    ) -> int:
+        """Create a user with an Admin-assigned role."""
+        _require_permission(actor, "manage_users")
+        return self._create_user_row(username, display_name, password, role_name)
+
+    def update_user_access(
+        self,
+        user_id: int,
+        role_name: str,
+        is_active: int,
+        actor: UserSession | None = None,
+    ) -> None:
+        """Update an existing user's role or active status (Admin only)."""
+        _require_permission(actor, "manage_users")
+        if role_name not in (ADMIN_ROLE, HR_ROLE, VIEWER_ROLE):
+            raise ValueError(f"Invalid role '{role_name}'.")
+        if int(is_active) not in (0, 1):
+            raise ValueError("Active status must be 0 or 1.")
+        if actor is not None and int(user_id) == actor.user_id and (
+            int(is_active) == 0 or role_name != ADMIN_ROLE
+        ):
+            raise ValueError("You cannot deactivate or demote your own active Admin account.")
+        self.ensure_rbac_tables()
+        role_row = self.fetch_one(
+            "SELECT role_id FROM hr_oltp.roles WHERE role_name = %s LIMIT 1",
+            (role_name,),
+        )
+        if not role_row:
+            raise RuntimeError(f"Role '{role_name}' not found.")
+        self.execute_query(
+            "UPDATE hr_oltp.app_users SET role_id = %s, is_active = %s WHERE user_id = %s",
+            (int(role_row["role_id"]), int(is_active), int(user_id)),
+        )
+
 
 class EmployeeManager(DatabaseConnection):
     """Handles OLTP employee CRUD and Data Warehouse SCD Type 2 operations."""
