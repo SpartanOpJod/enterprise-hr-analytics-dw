@@ -202,6 +202,8 @@ def render_login_gate(auth_mgr: AuthManager) -> None:
 
             with signin_tab:
                 st.subheader("Welcome back")
+                if auth_notice := st.session_state.pop("auth_notice", None):
+                    st.warning(auth_notice)
                 with st.form("login_form", clear_on_submit=False):
                     username = st.text_input("Username", placeholder="admin, hr, or analyst")
                     password = st.text_input("Password", type="password", placeholder="Enter your password")
@@ -861,6 +863,19 @@ def render_hr_operations(
                                     f"Cannot update profile or salary for resigned employee ({emp_row['emp_code']}). "
                                     "Change Employment Status to 'Active' first if rehiring."
                                 )
+                            if int(emp_row["attrition_flag"]) == 0 and target_attrition == 1:
+                                extra_edited = (
+                                    int(emp_row["department_id"]) != int(target_dept_id)
+                                    or str(emp_row["job_role"]) != str(new_role)
+                                    or int(emp_row["job_level"]) != int(new_level)
+                                    or round(float(emp_row["monthly_income"]), 2) != round(float(new_income), 2)
+                                    or overtime_changed
+                                )
+                                if extra_edited:
+                                    raise ValueError(
+                                        f"Cannot combine salary, role, department, level, or overtime edits with "
+                                        f"marking {emp_row['emp_code']} Resigned. Update status separately."
+                                    )
 
                             if not scd_changed and not overtime_changed:
                                 st.info(
@@ -1326,9 +1341,28 @@ def render_hr_operations(
 def main() -> None:
     _init_auth_state()
     auth_mgr, emp_mgr, proj_mgr, rev_mgr, analytics_mgr = get_managers()
-    if not st.session_state.get("auth_authenticated", False):
+    curr_user = _current_user()
+    if curr_user is None:
         render_login_gate(auth_mgr)
         st.stop()
+
+    try:
+        refreshed_user = auth_mgr.refresh_session(curr_user)
+    except Exception:
+        refreshed_user = curr_user
+
+    if refreshed_user is None:
+        _sign_out()
+        st.session_state["auth_notice"] = (
+            "Your session ended because your account was disabled or removed."
+        )
+        render_login_gate(auth_mgr)
+        st.stop()
+    if refreshed_user != curr_user:
+        st.session_state["auth_user"] = refreshed_user
+        st.session_state["auth_role"] = refreshed_user.role_name
+        st.session_state["auth_display_name"] = refreshed_user.display_name
+        st.session_state.pop("hr_ops_tab", None)
 
     is_ready = render_connection_sidebar(emp_mgr, auth_mgr)
 

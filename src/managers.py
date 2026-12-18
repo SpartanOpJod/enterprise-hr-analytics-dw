@@ -175,9 +175,30 @@ class AuthManager(DatabaseConnection):
             raise ValueError(
                 "Full Name must be 2-60 characters and contain letters only."
             )
-        if not password or len(password) < 6 or len(password) > 128:
-            raise ValueError("Password must be between 6 and 128 characters.")
+        if not password or len(password.strip()) < 6 or len(password) > 128:
+            raise ValueError("Password must be between 6 and 128 non-blank characters.")
         return clean_user, clean_name
+
+    def refresh_session(self, session: UserSession) -> UserSession | None:
+        """Re-check active flag and live role from hr_oltp.app_users."""
+        row = self.fetch_one(
+            """
+            SELECT u.user_id, u.username, u.display_name, u.is_active, r.role_name
+            FROM hr_oltp.app_users u
+            JOIN hr_oltp.roles r ON u.role_id = r.role_id
+            WHERE u.user_id = %s
+            LIMIT 1
+            """,
+            (int(session.user_id),),
+        )
+        if not row or int(row["is_active"] or 0) != 1:
+            return None
+        return UserSession(
+            user_id=int(row["user_id"]),
+            username=str(row["username"]),
+            display_name=str(row["display_name"]),
+            role_name=str(row["role_name"]),
+        )
 
     def _create_user_row(self, username: str, display_name: str, password: str, role_name: str) -> int:
         """Insert a new user into hr_oltp.app_users with PBKDF2 password hash."""
@@ -445,7 +466,11 @@ class EmployeeManager(DatabaseConnection):
             raise ValueError("Attrition flag must be 0 (Active) or 1 (Attrited).")
         try:
             curr = self.fetch_one(
-                "SELECT emp_code, attrition_flag FROM hr_oltp.employees WHERE employee_id = %s",
+                """
+                SELECT emp_code, department_id, job_role, job_level, monthly_income, overtime, attrition_flag
+                FROM hr_oltp.employees
+                WHERE employee_id = %s
+                """,
                 (int(employee_id),),
             )
             if not curr:
@@ -456,6 +481,19 @@ class EmployeeManager(DatabaseConnection):
                     f"Cannot update profile or salary for resigned employee ({curr['emp_code']}). "
                     "Set Employment Status to 'Active' first if rehiring."
                 )
+            if curr_attrition == 0 and int(new_attrition_flag) == 1:
+                other_changed = (
+                    int(curr["department_id"]) != int(new_department_id)
+                    or str(curr["job_role"]) != new_job_role.strip()
+                    or int(curr["job_level"]) != int(new_job_level)
+                    or round(float(curr["monthly_income"]), 2) != round(float(new_monthly_income), 2)
+                    or str(curr["overtime"]) != new_overtime
+                )
+                if other_changed:
+                    raise ValueError(
+                        f"Cannot combine salary, role, department, level, or overtime edits with marking "
+                        f"{curr['emp_code']} Resigned. Update status to Resigned separately."
+                    )
 
             args = (
                 int(employee_id),
